@@ -25,7 +25,8 @@ use quantacrypt_studio::density::{
 };
 use quantacrypt_studio::icon::app_icon_rgba;
 use quantacrypt_studio::pqc_lattice::{
-    run_ml_kem_lab, run_ml_kem_lab_params, run_pqc_signature_lab, sample_sparse_challenge,
+    run_ml_dsa_parameter_sweep, run_ml_dsa_profile_lab, run_ml_kem_lab, run_ml_kem_lab_params,
+    run_pqc_signature_lab, sample_sparse_challenge, MlDsaParameterScorecard, MlDsaProfile,
     MlKemProfile, RingPoly, ML_KEM_Q,
 };
 use quantacrypt_studio::qkd::{
@@ -684,5 +685,51 @@ fn headless_gui_ctrl_k_opens_palette_loads_qasm_and_runs_threshold_sweep() {
     assert!(!app.show_threshold_modal);
     assert_eq!(app.stage, AppStage::ModuleWorkspace);
 
+    // Palette actions also search and trigger FIPS 204 ML-DSA parameter sweep
+    let entries = build_palette_entries();
+    assert!(search_palette_entries(&entries, "ml-dsa", 5)
+        .iter()
+        .any(|e| matches!(e.action, PaletteAction::RunMlDsaSweep)));
+    app.execute_palette_action(PaletteAction::RunMlDsaSweep);
+    assert!(app.show_ml_dsa_modal);
+    assert_eq!(app.last_ml_dsa_scorecard.as_ref().expect("ml-dsa").rows.len(), 4);
+    send(&mut app, eframe::egui::Key::Escape, eframe::egui::Modifiers::NONE);
+    assert!(!app.show_ml_dsa_modal);
+
     let _ = std::fs::remove_file(&tmp_db);
+}
+
+#[test]
+fn fips_204_ml_dsa_parameter_sweep_verifies_rejection_bounds_and_exports() {
+    let card = run_ml_dsa_parameter_sweep(256, false, 2026);
+    assert_eq!(card.rows.len(), 4);
+    assert_eq!(card.rows[1].profile, MlDsaProfile::MlDsa44);
+    assert_eq!(card.rows[1].gamma1, 1 << 17);
+    assert_eq!(card.rows[1].tau, 39);
+    assert_eq!(card.rows[2].profile, MlDsaProfile::MlDsa65);
+    assert_eq!(card.rows[2].gamma1, 1 << 19);
+    assert_eq!(card.rows[2].tau, 49);
+    assert_eq!(card.rows[3].profile, MlDsaProfile::MlDsa87);
+    assert_eq!(card.rows[3].tau, 60);
+
+    for r in &card.rows {
+        assert!(r.merkle_lamport_valid);
+        assert!(r.max_accepted_inf_norm < r.safe_inf_bound);
+        assert!(r.theoretical_acceptance_rate > 0.0 && r.theoretical_acceptance_rate < 1.0);
+        assert!(r.empirical_acceptance_rate > 0.0 && r.empirical_acceptance_rate <= 1.0);
+    }
+
+    let tampered = run_ml_dsa_profile_lab(MlDsaProfile::MlDsa44, 64, true, 2026);
+    assert!(!tampered.merkle_lamport_valid);
+
+    let json = card.to_json_pretty().expect("serialize ml-dsa json");
+    let parsed: MlDsaParameterScorecard =
+        serde_json::from_str(&json).expect("roundtrip ml-dsa json");
+    assert_eq!(parsed.rows.len(), 4);
+
+    let csv = card.to_csv();
+    assert_eq!(csv.lines().count(), 5);
+    assert!(csv.contains("ML-DSA-44"));
+    assert!(csv.contains("ML-DSA-65"));
+    assert!(csv.contains("ML-DSA-87"));
 }

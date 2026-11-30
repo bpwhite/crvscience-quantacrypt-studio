@@ -616,3 +616,282 @@ pub fn run_pqc_signature_lab(
         merkle_lamport,
     }
 }
+
+/// NIST FIPS 204 ML-DSA (Dilithium) standardized parameter sets + inspectable pedagogical profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MlDsaProfile {
+    Pedagogical16,
+    MlDsa44,
+    MlDsa65,
+    MlDsa87,
+}
+
+impl MlDsaProfile {
+    pub const ALL: [Self; 4] = [
+        Self::Pedagogical16,
+        Self::MlDsa44,
+        Self::MlDsa65,
+        Self::MlDsa87,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Pedagogical16 => "ped16",
+            Self::MlDsa44 => "ML-DSA-44",
+            Self::MlDsa65 => "ML-DSA-65",
+            Self::MlDsa87 => "ML-DSA-87",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pedagogical16 => "Pedagogical 16-Coeff Slice (gamma1=192, eta=2, tau=6)",
+            Self::MlDsa44 => "FIPS 204 ML-DSA-44 (k=4, l=4, gamma1=2^17, eta=2, tau=39, Cat 2)",
+            Self::MlDsa65 => "FIPS 204 ML-DSA-65 (k=6, l=5, gamma1=2^19, eta=4, tau=49, Cat 3)",
+            Self::MlDsa87 => "FIPS 204 ML-DSA-87 (k=8, l=7, gamma1=2^19, eta=2, tau=60, Cat 5)",
+        }
+    }
+
+    pub fn nist_category(self) -> u8 {
+        match self {
+            Self::Pedagogical16 => 0,
+            Self::MlDsa44 => 2,
+            Self::MlDsa65 => 3,
+            Self::MlDsa87 => 5,
+        }
+    }
+
+    /// Matrix dimensions `(k, l)` over `R_q` (`n = 256` for FIPS 204, `n = 16` for pedagogical).
+    pub fn matrix_dims_k_l(self) -> (usize, usize) {
+        match self {
+            Self::Pedagogical16 => (1, 1),
+            Self::MlDsa44 => (4, 4),
+            Self::MlDsa65 => (6, 5),
+            Self::MlDsa87 => (8, 7),
+        }
+    }
+
+    /// Exact FIPS 204 `(gamma1, eta, tau)`.
+    pub fn fips_params(self) -> (i32, i32, usize) {
+        match self {
+            Self::Pedagogical16 => (192, 2, 6),
+            Self::MlDsa44 => (1 << 17, 2, 39),
+            Self::MlDsa65 => (1 << 19, 4, 49),
+            Self::MlDsa87 => (1 << 19, 2, 60),
+        }
+    }
+
+    /// Exact theoretical per-attempt uniform-box acceptance probability `(1 - 2*beta/(2*gamma1 - 1))^(l * n)`
+    /// (with `n=16` for Pedagogical16 and `n=256` for FIPS 204 profiles).
+    pub fn theoretical_acceptance_rate(self) -> f64 {
+        let (_, l) = self.matrix_dims_k_l();
+        let n = match self {
+            Self::Pedagogical16 => 16usize,
+            Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => 256usize,
+        };
+        let (gamma1, eta, tau) = self.fips_params();
+        let beta = (tau as i64) * (eta as i64);
+        let safe_span = (2 * (gamma1 as i64 - beta) - 1).max(1) as f64;
+        let full_span = (2 * (gamma1 as i64) - 1).max(1) as f64;
+        (safe_span / full_span).clamp(0.0, 1.0).powi((l * n) as i32)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MlDsaSweepRow {
+    pub profile: MlDsaProfile,
+    pub profile_code: String,
+    pub nist_category: u8,
+    pub matrix_k: usize,
+    pub matrix_l: usize,
+    pub gamma1: i32,
+    pub eta: i32,
+    pub tau: usize,
+    pub beta: i32,
+    pub safe_inf_bound: i32,
+    pub trials: usize,
+    pub accepted_signatures: usize,
+    pub rejected_aborts: usize,
+    pub theoretical_acceptance_rate: f64,
+    pub empirical_acceptance_rate: f64,
+    pub expected_attempts_per_sig: f64,
+    pub mean_accepted_inf_norm: f64,
+    pub max_accepted_inf_norm: i32,
+    pub merkle_lamport_valid: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MlDsaParameterScorecard {
+    pub schema_version: String,
+    pub trials_per_profile: usize,
+    pub tamper_tested: bool,
+    pub seed: u64,
+    pub rows: Vec<MlDsaSweepRow>,
+}
+
+impl MlDsaParameterScorecard {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "profile_code,nist_category,matrix_k,matrix_l,gamma1,eta,tau,beta,safe_inf_bound,trials,accepted_signatures,rejected_aborts,theoretical_acceptance_rate,empirical_acceptance_rate,expected_attempts_per_sig,mean_accepted_inf_norm,max_accepted_inf_norm,merkle_lamport_valid\n",
+        );
+        for r in &self.rows {
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{},{},{},{:.6},{:.6},{:.3},{:.2},{},{}\n",
+                r.profile_code,
+                r.nist_category,
+                r.matrix_k,
+                r.matrix_l,
+                r.gamma1,
+                r.eta,
+                r.tau,
+                r.beta,
+                r.safe_inf_bound,
+                r.trials,
+                r.accepted_signatures,
+                r.rejected_aborts,
+                r.theoretical_acceptance_rate,
+                r.empirical_acceptance_rate,
+                r.expected_attempts_per_sig,
+                r.mean_accepted_inf_norm,
+                r.max_accepted_inf_norm,
+                r.merkle_lamport_valid,
+            ));
+        }
+        out
+    }
+}
+
+/// Runs empirical Fiat-Shamir with Aborts sampling (`z = y + c*s`, `||z||_inf < gamma1 - beta`)
+/// under the selected FIPS 204 ML-DSA parameter set (evaluating `l * 256` coordinates for full profiles).
+pub fn run_ml_dsa_profile_lab(
+    profile: MlDsaProfile,
+    trials: usize,
+    tamper_message: bool,
+    seed: u64,
+) -> MlDsaSweepRow {
+    let trials = trials.clamp(64, 10_000);
+    let (matrix_k, matrix_l) = profile.matrix_dims_k_l();
+    let (gamma1, eta, tau) = profile.fips_params();
+    let beta = (tau as i32) * eta;
+    let safe_inf_bound = (gamma1 - beta).max(1);
+    let theoretical_acceptance_rate = profile.theoretical_acceptance_rate();
+
+    let n_poly = match profile {
+        MlDsaProfile::Pedagogical16 => 16usize,
+        MlDsaProfile::MlDsa44 | MlDsaProfile::MlDsa65 | MlDsaProfile::MlDsa87 => 256usize,
+    };
+    let mut rng = DeterministicRng::from_seed(seed ^ ((profile.nist_category() as u64) * 0x9E37_79B9));
+    let secret_polys: Vec<Vec<i32>> = (0..matrix_l)
+        .map(|_| {
+            (0..n_poly)
+                .map(|_| (rng.next_usize((2 * eta + 1) as usize) as i32) - eta)
+                .collect()
+        })
+        .collect();
+
+    let span = (2 * (gamma1 as i64)) as usize;
+    let mut accepted = 0usize;
+    let mut inf_norm_sum = 0_u64;
+    let mut max_accepted_inf_norm = 0_i32;
+
+    for _ in 0..trials {
+        let challenge_c = sample_sparse_challenge(n_poly, tau, &mut rng);
+        let mut trial_ok = true;
+        let mut trial_inf = 0_i32;
+
+        for s_poly in &secret_polys {
+            let cs = negacyclic_int_mul(&challenge_c, s_poly);
+            for &cs_i in &cs {
+                let y_i = (rng.next_usize(span) as i32) - gamma1 + 1;
+                let z_i = y_i + cs_i.clamp(-beta, beta);
+                let az = z_i.abs();
+                if az > trial_inf {
+                    trial_inf = az;
+                }
+                if az >= safe_inf_bound {
+                    trial_ok = false;
+                    break;
+                }
+            }
+            if !trial_ok {
+                break;
+            }
+        }
+
+        if trial_ok {
+            accepted += 1;
+            inf_norm_sum += trial_inf as u64;
+            if trial_inf > max_accepted_inf_norm {
+                max_accepted_inf_norm = trial_inf;
+            }
+        }
+    }
+
+    let empirical_acceptance_rate = accepted as f64 / trials as f64;
+    let expected_attempts_per_sig = if empirical_acceptance_rate > 1e-6 {
+        1.0 / empirical_acceptance_rate
+    } else {
+        trials as f64
+    };
+    let mean_accepted_inf_norm = if accepted > 0 {
+        inf_norm_sum as f64 / accepted as f64
+    } else {
+        0.0
+    };
+    let ml_demo = MerkleLamportDemo::run(
+        seed ^ 0xA5A5_5A5A,
+        3,
+        2,
+        "CRV-Science FIPS-204 Signature Telemetry",
+        tamper_message,
+    );
+
+    MlDsaSweepRow {
+        profile,
+        profile_code: profile.code().to_string(),
+        nist_category: profile.nist_category(),
+        matrix_k,
+        matrix_l,
+        gamma1,
+        eta,
+        tau,
+        beta,
+        safe_inf_bound,
+        trials,
+        accepted_signatures: accepted,
+        rejected_aborts: trials - accepted,
+        theoretical_acceptance_rate,
+        empirical_acceptance_rate,
+        expected_attempts_per_sig,
+        mean_accepted_inf_norm,
+        max_accepted_inf_norm,
+        merkle_lamport_valid: if tamper_message {
+            ml_demo.valid_tampered
+        } else {
+            ml_demo.valid_original
+        },
+    }
+}
+
+pub fn run_ml_dsa_parameter_sweep(
+    trials_per_profile: usize,
+    tamper_message: bool,
+    seed: u64,
+) -> MlDsaParameterScorecard {
+    let trials = trials_per_profile.clamp(64, 10_000);
+    let rows = MlDsaProfile::ALL
+        .iter()
+        .map(|&p| run_ml_dsa_profile_lab(p, trials, tamper_message, seed))
+        .collect();
+    MlDsaParameterScorecard {
+        schema_version: "quantacrypt_ml_dsa_scorecard_v1".to_string(),
+        trials_per_profile: trials,
+        tamper_tested: tamper_message,
+        seed,
+        rows,
+    }
+}

@@ -22,7 +22,9 @@ use quantacrypt_studio::cryptanalysis::{run_grover_key_search, run_shor_cryptana
 use quantacrypt_studio::curriculum::ModuleId;
 use quantacrypt_studio::gui::{render_headless_screenshot, QuantaCryptApp};
 use quantacrypt_studio::icon::app_icon_data;
-use quantacrypt_studio::pqc_lattice::{run_ml_kem_lab, MlKemProfile};
+use quantacrypt_studio::pqc_lattice::{
+    run_ml_dsa_parameter_sweep, run_ml_dsa_profile_lab, run_ml_kem_lab, MlDsaProfile, MlKemProfile,
+};
 use quantacrypt_studio::qkd::{
     run_depolarizing_threshold_scorecard, simulate_b92, simulate_bb84, simulate_e91,
 };
@@ -74,6 +76,9 @@ enum Commands {
         /// Deterministic RNG seed
         #[arg(long, default_value_t = 2026)]
         seed: u64,
+        /// Optional path to write structured JSON circuit & measurement report
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
     /// Run headless Quantum Key Distribution simulation (`bb84`, `e91`, or `b92`)
     SimulateQkd {
@@ -132,6 +137,26 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Run NIST FIPS 204 ML-DSA (44/65/87) Fiat-Shamir with Aborts rejection-sampling lab
+    MlDsaDemo {
+        /// Profile: `ped16`, `44`, `65`, `87`, or `all`
+        #[arg(long, default_value = "all")]
+        profile: String,
+        /// Signing trial attempts per profile
+        #[arg(long, default_value_t = 512)]
+        trials: usize,
+        /// Test tampered message detection on Merkle-Lamport authentication
+        #[arg(long)]
+        tamper: bool,
+        #[arg(long, default_value_t = 2026)]
+        seed: u64,
+        /// Output format: table, json, or csv
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional path to write JSON or CSV output
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[cfg(windows)]
@@ -156,7 +181,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(cmd) = cli.command {
         match cmd {
-            Commands::RunQasm { path, shots, seed } => {
+            Commands::RunQasm { path, shots, seed, json_out } => {
                 let shots = shots.max(1);
                 let src = fs::read_to_string(&path)?;
                 let circuit = QuantumCircuit::from_openqasm(&src)
@@ -175,14 +200,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Top Sampled Basis Outcomes ({} shots):", shots);
                 let mut pairs: Vec<(usize, usize)> = counts.into_iter().collect();
                 pairs.sort_by(|a, b| b.1.cmp(&a.1));
-                for (idx, cnt) in pairs.into_iter().take(12) {
+                for (idx, cnt) in pairs.iter().take(12) {
                     println!(
                         "  |{:0width$b}> : {:5} ({:6.2}%)",
                         idx,
                         cnt,
-                        (cnt as f64) * 100.0 / (shots as f64),
+                        (*cnt as f64) * 100.0 / (shots as f64),
                         width = circuit.num_qubits
                     );
+                }
+                if let Some(out_path) = json_out {
+                    let top_outcomes: Vec<serde_json::Value> = pairs
+                        .iter()
+                        .take(32)
+                        .map(|&(idx, cnt)| {
+                            serde_json::json!({
+                                "bitstring": format!("{:0width$b}", idx, width = circuit.num_qubits),
+                                "count": cnt,
+                                "probability": (cnt as f64) / (shots as f64),
+                            })
+                        })
+                        .collect();
+                    let payload = serde_json::json!({
+                        "circuit": path.display().to_string(),
+                        "num_qubits": circuit.num_qubits,
+                        "num_operations": circuit.ops.len(),
+                        "shots": shots,
+                        "seed": seed,
+                        "bipartite_entanglement_ebits": ebits,
+                        "top_outcomes": top_outcomes,
+                    });
+                    fs::write(&out_path, serde_json::to_string_pretty(&payload)?)?;
+                    println!("Wrote OpenQASM JSON report to {}", out_path.display());
                 }
             }
             Commands::SimulateQkd {
@@ -348,6 +397,120 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     fs::write(&path, &text)?;
                     println!(
                         "Wrote depolarizing threshold scorecard ({format}) to {}",
+                        path.display()
+                    );
+                } else {
+                    println!("{text}");
+                }
+            }
+            Commands::MlDsaDemo {
+                profile,
+                trials,
+                tamper,
+                seed,
+                format,
+                out,
+            } => {
+                let card = match profile.to_ascii_lowercase().as_str() {
+                    "ped16" => quantacrypt_studio::pqc_lattice::MlDsaParameterScorecard {
+                        schema_version: "quantacrypt_ml_dsa_scorecard_v1".to_string(),
+                        trials_per_profile: trials.clamp(64, 10_000),
+                        tamper_tested: tamper,
+                        seed,
+                        rows: vec![run_ml_dsa_profile_lab(
+                            MlDsaProfile::Pedagogical16,
+                            trials,
+                            tamper,
+                            seed,
+                        )],
+                    },
+                    "44" | "ml-dsa-44" => quantacrypt_studio::pqc_lattice::MlDsaParameterScorecard {
+                        schema_version: "quantacrypt_ml_dsa_scorecard_v1".to_string(),
+                        trials_per_profile: trials.clamp(64, 10_000),
+                        tamper_tested: tamper,
+                        seed,
+                        rows: vec![run_ml_dsa_profile_lab(
+                            MlDsaProfile::MlDsa44,
+                            trials,
+                            tamper,
+                            seed,
+                        )],
+                    },
+                    "65" | "ml-dsa-65" => quantacrypt_studio::pqc_lattice::MlDsaParameterScorecard {
+                        schema_version: "quantacrypt_ml_dsa_scorecard_v1".to_string(),
+                        trials_per_profile: trials.clamp(64, 10_000),
+                        tamper_tested: tamper,
+                        seed,
+                        rows: vec![run_ml_dsa_profile_lab(
+                            MlDsaProfile::MlDsa65,
+                            trials,
+                            tamper,
+                            seed,
+                        )],
+                    },
+                    "87" | "ml-dsa-87" => quantacrypt_studio::pqc_lattice::MlDsaParameterScorecard {
+                        schema_version: "quantacrypt_ml_dsa_scorecard_v1".to_string(),
+                        trials_per_profile: trials.clamp(64, 10_000),
+                        tamper_tested: tamper,
+                        seed,
+                        rows: vec![run_ml_dsa_profile_lab(
+                            MlDsaProfile::MlDsa87,
+                            trials,
+                            tamper,
+                            seed,
+                        )],
+                    },
+                    _ => run_ml_dsa_parameter_sweep(trials, tamper, seed),
+                };
+                let text = match format.to_ascii_lowercase().as_str() {
+                    "json" => card.to_json_pretty()?,
+                    "csv" => card.to_csv(),
+                    "table" => {
+                        let mut buf = format!(
+                            "=== NIST FIPS 204 ML-DSA Rejection-Sampling Scorecard (trials={}, tamper={}, seed={}) ===\n\
+                             {:<11} {:>4} {:>5} {:>8} {:>4} {:>4} {:>6} {:>9} {:>9} {:>8} {:>6}\n",
+                            card.trials_per_profile,
+                            card.tamper_tested,
+                            card.seed,
+                            "Profile",
+                            "Cat",
+                            "(k,l)",
+                            "gamma1",
+                            "eta",
+                            "tau",
+                            "beta",
+                            "Th_Acc%",
+                            "Emp_Acc%",
+                            "Max|z|",
+                            "ML_OK"
+                        );
+                        for r in &card.rows {
+                            buf.push_str(&format!(
+                                "{:<11} {:>4} ({},{}) {:>8} {:>4} {:>4} {:>6} {:>8.2}% {:>8.2}% {:>8} {:>6}\n",
+                                r.profile_code,
+                                r.nist_category,
+                                r.matrix_k,
+                                r.matrix_l,
+                                r.gamma1,
+                                r.eta,
+                                r.tau,
+                                r.beta,
+                                r.theoretical_acceptance_rate * 100.0,
+                                r.empirical_acceptance_rate * 100.0,
+                                r.max_accepted_inf_norm,
+                                if r.merkle_lamport_valid { "PASS" } else { "REJECT" }
+                            ));
+                        }
+                        buf
+                    }
+                    other => {
+                        return Err(format!("Unsupported format '{other}'; expected table, json, or csv").into());
+                    }
+                };
+                if let Some(path) = out {
+                    fs::write(&path, &text)?;
+                    println!(
+                        "Wrote ML-DSA rejection-sampling scorecard ({format}) to {}",
                         path.display()
                     );
                 } else {

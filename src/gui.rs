@@ -24,7 +24,9 @@ use crate::plotter::{
     draw_phosphor_screen, draw_photon_stream_labeled, draw_qaoa_ring_graph, draw_repeater_chain,
     draw_scientific_plot, draw_surface_code_grid, PlotHThreshold, PlotSeries,
 };
-use crate::pqc_lattice::{run_ml_kem_lab, MlKemProfile};
+use crate::pqc_lattice::{
+    run_ml_dsa_parameter_sweep, run_ml_kem_lab, MlDsaParameterScorecard, MlKemProfile,
+};
 use crate::qkd::{run_depolarizing_threshold_scorecard, DepolarizingThresholdScorecard};
 use crate::qudit::{run_qudit_lab, QuditPreset};
 use crate::statevector::{GateOp, QuantumCircuit, Statevector};
@@ -52,6 +54,9 @@ pub enum PaletteAction {
     RunThresholdSweep,
     ExportThresholdJson,
     ExportThresholdCsv,
+    RunMlDsaSweep,
+    ExportMlDsaJson,
+    ExportMlDsaCsv,
     OpenWorksetModal,
     QuickSaveF5,
     QuickLoadF9,
@@ -123,6 +128,24 @@ pub fn build_palette_entries() -> Vec<PaletteEntry> {
         "Export: Depolarizing Threshold Scorecard (.csv)".to_string(),
         "Write QKD & surface-code fidelity scorecard to CSV".to_string(),
         PaletteAction::ExportThresholdCsv,
+    );
+    push(
+        "PQC",
+        "Run FIPS 204 ML-DSA (44/65/87) Rejection-Sampling Sweep".to_string(),
+        "Benchmark theoretical vs. empirical Fiat-Shamir with Aborts acceptance across ML-DSA profiles".to_string(),
+        PaletteAction::RunMlDsaSweep,
+    );
+    push(
+        "Export",
+        "Export: FIPS 204 ML-DSA Scorecard (.json)".to_string(),
+        "Write ML-DSA (ped16/44/65/87) rejection-sampling scorecard to JSON".to_string(),
+        PaletteAction::ExportMlDsaJson,
+    );
+    push(
+        "Export",
+        "Export: FIPS 204 ML-DSA Scorecard (.csv)".to_string(),
+        "Write ML-DSA (ped16/44/65/87) rejection-sampling scorecard to CSV".to_string(),
+        PaletteAction::ExportMlDsaCsv,
     );
     push(
         "Export",
@@ -210,6 +233,8 @@ pub struct QuantaCryptApp {
     pub cmd_entries: Vec<PaletteEntry>,
     pub show_threshold_modal: bool,
     pub last_threshold_scorecard: Option<DepolarizingThresholdScorecard>,
+    pub show_ml_dsa_modal: bool,
+    pub last_ml_dsa_scorecard: Option<MlDsaParameterScorecard>,
     pub slot_name_input: String,
     pub json_path_input: String,
     pub slot_list_cache: Vec<WorksetSlotSummary>,
@@ -267,6 +292,8 @@ impl QuantaCryptApp {
             cmd_entries: build_palette_entries(),
             show_threshold_modal: false,
             last_threshold_scorecard: None,
+            show_ml_dsa_modal: false,
+            last_ml_dsa_scorecard: None,
             slot_name_input: "session_alpha".to_string(),
             json_path_input: "session_alpha.qworkset.json".to_string(),
             slot_list_cache,
@@ -313,6 +340,59 @@ impl QuantaCryptApp {
         }
         self.last_threshold_scorecard
             .get_or_insert_with(|| run_depolarizing_threshold_scorecard(1024, self.ws.seed))
+    }
+
+    pub fn ensure_ml_dsa_scorecard(&mut self) -> &MlDsaParameterScorecard {
+        if self.last_ml_dsa_scorecard.is_none() {
+            self.last_ml_dsa_scorecard = Some(run_ml_dsa_parameter_sweep(512, false, self.ws.seed));
+        }
+        self.last_ml_dsa_scorecard
+            .get_or_insert_with(|| run_ml_dsa_parameter_sweep(512, false, self.ws.seed))
+    }
+
+    fn export_ml_dsa_scorecard_dialog(&mut self, is_csv: bool) {
+        let card = self.ensure_ml_dsa_scorecard().clone();
+        let (default_name, filter_lbl, ext, payload_res) = if is_csv {
+            (
+                "quantacrypt_ml_dsa_scorecard.csv",
+                "CSV Table",
+                "csv",
+                Ok(card.to_csv()),
+            )
+        } else {
+            (
+                "quantacrypt_ml_dsa_scorecard.json",
+                "JSON Scorecard",
+                "json",
+                card.to_json_pretty()
+                    .map_err(|e| format!("JSON serialize error: {e}")),
+            )
+        };
+        let payload = match payload_res {
+            Ok(txt) => txt,
+            Err(e) => {
+                self.status_banner = e;
+                return;
+            }
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(filter_lbl, &[ext])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            match std::fs::write(&path, payload) {
+                Ok(()) => {
+                    self.status_banner = format!(
+                        "Exported FIPS 204 ML-DSA scorecard ({}) to {}",
+                        ext.to_uppercase(),
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    self.status_banner = format!("ML-DSA export error: {e}");
+                }
+            }
+        }
     }
 
     fn export_threshold_scorecard_dialog(&mut self, is_csv: bool) {
@@ -404,6 +484,21 @@ impl QuantaCryptApp {
             }
             PaletteAction::ExportThresholdJson => self.export_threshold_scorecard_dialog(false),
             PaletteAction::ExportThresholdCsv => self.export_threshold_scorecard_dialog(true),
+            PaletteAction::RunMlDsaSweep => {
+                let card = run_ml_dsa_parameter_sweep(512, false, self.ws.seed);
+                self.status_banner = format!(
+                    "ML-DSA sweep complete ({} profiles, ML-DSA-65 empirical accept={:.1}%).",
+                    card.rows.len(),
+                    card.rows
+                        .get(2)
+                        .map(|r| r.empirical_acceptance_rate * 100.0)
+                        .unwrap_or(0.0)
+                );
+                self.last_ml_dsa_scorecard = Some(card);
+                self.show_ml_dsa_modal = true;
+            }
+            PaletteAction::ExportMlDsaJson => self.export_ml_dsa_scorecard_dialog(false),
+            PaletteAction::ExportMlDsaCsv => self.export_ml_dsa_scorecard_dialog(true),
             PaletteAction::OpenWorksetModal => {
                 self.refresh_slot_list();
                 self.show_workset_modal = true;
@@ -1070,6 +1165,9 @@ impl QuantaCryptApp {
                         self.arena.c4_acc_bins.fill(0);
                         self.arena.c4_trials = 0;
                         self.arena.c4_accepted = 0;
+                    }
+                    if ui.small_button("FIPS 204 Parameter Sweep...").clicked() {
+                        self.execute_palette_action(PaletteAction::RunMlDsaSweep);
                     }
                 }
                 ModuleId::A1SurfaceCode => {
@@ -2097,6 +2195,78 @@ impl QuantaCryptApp {
                 self.export_threshold_scorecard_dialog(is_csv);
             }
         }
+        if self.show_ml_dsa_modal {
+            let mut open = self.show_ml_dsa_modal;
+            let mut rerun_req = false;
+            let mut export_req: Option<bool> = None;
+            let card_opt = self.last_ml_dsa_scorecard.clone();
+            egui::Window::new("NIST FIPS 204 ML-DSA (44/65/87) Rejection-Sampling Scorecard")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(720.0)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    if let Some(card) = &card_opt {
+                        ui.label(
+                            RichText::new(format!(
+                                "Fiat-Shamir with Aborts: ||z||_inf < gamma1 - beta ({} trials/profile, seed={})",
+                                card.trials_per_profile, card.seed
+                            ))
+                            .strong(),
+                        );
+                        ui.separator();
+                        egui::Grid::new("ml_dsa_scorecard_grid").striped(true).show(ui, |ui| {
+                            ui.strong("Profile");
+                            ui.strong("(k, l)");
+                            ui.strong("gamma1");
+                            ui.strong("eta");
+                            ui.strong("tau");
+                            ui.strong("beta");
+                            ui.strong("Theory Acc");
+                            ui.strong("Empirical Acc");
+                            ui.strong("Max |z|");
+                            ui.end_row();
+                            for r in &card.rows {
+                                ui.label(&r.profile_code);
+                                ui.monospace(format!("({},{})", r.matrix_k, r.matrix_l));
+                                ui.monospace(format!("{}", r.gamma1));
+                                ui.monospace(format!("{}", r.eta));
+                                ui.monospace(format!("{}", r.tau));
+                                ui.monospace(format!("{}", r.beta));
+                                ui.monospace(format!("{:.2}%", r.theoretical_acceptance_rate * 100.0));
+                                ui.monospace(format!("{:.2}%", r.empirical_acceptance_rate * 100.0));
+                                ui.monospace(format!("{}", r.max_accepted_inf_norm));
+                                ui.end_row();
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Re-Run Sweep").clicked() {
+                            rerun_req = true;
+                        }
+                        if ui.button("Export JSON...").clicked() {
+                            export_req = Some(false);
+                        }
+                        if ui.button("Export CSV...").clicked() {
+                            export_req = Some(true);
+                        }
+                        if ui.button("Close (Esc)").clicked() {
+                            self.show_ml_dsa_modal = false;
+                        }
+                    });
+                });
+            if !open {
+                self.show_ml_dsa_modal = false;
+            }
+            if rerun_req {
+                self.execute_palette_action(PaletteAction::RunMlDsaSweep);
+            }
+            if let Some(is_csv) = export_req {
+                self.export_ml_dsa_scorecard_dialog(is_csv);
+            }
+        }
     }
 
     pub fn ui_step(&mut self, ctx: &egui::Context) {
@@ -2128,6 +2298,8 @@ impl QuantaCryptApp {
         if esc_pressed {
             if self.cmd_palette_open {
                 self.cmd_palette_open = false;
+            } else if self.show_ml_dsa_modal {
+                self.show_ml_dsa_modal = false;
             } else if self.show_threshold_modal {
                 self.show_threshold_modal = false;
             } else if self.show_about_modal {
