@@ -26,8 +26,9 @@ use quantacrypt_studio::density::{
 use quantacrypt_studio::icon::app_icon_rgba;
 use quantacrypt_studio::pqc_lattice::{
     run_ml_dsa_parameter_sweep, run_ml_dsa_profile_lab, run_ml_kem_lab, run_ml_kem_lab_params,
-    run_pqc_signature_lab, sample_sparse_challenge, MlDsaParameterScorecard, MlDsaProfile,
-    MlKemProfile, RingPoly, ML_KEM_Q,
+    run_ml_kem_parameter_sweep, run_pqc_signature_lab, sample_sparse_challenge,
+    MlDsaParameterScorecard, MlDsaProfile, MlKemParameterScorecard, MlKemProfile, RingPoly,
+    ML_KEM_Q,
 };
 use quantacrypt_studio::qkd::{
     run_depolarizing_threshold_scorecard, simulate_b92, simulate_bb84, simulate_e91,
@@ -696,6 +697,16 @@ fn headless_gui_ctrl_k_opens_palette_loads_qasm_and_runs_threshold_sweep() {
     send(&mut app, eframe::egui::Key::Escape, eframe::egui::Modifiers::NONE);
     assert!(!app.show_ml_dsa_modal);
 
+    // Palette actions also search and trigger FIPS 203 ML-KEM parameter sweep
+    assert!(search_palette_entries(&entries, "ml-kem", 5)
+        .iter()
+        .any(|e| matches!(e.action, PaletteAction::RunMlKemSweep)));
+    app.execute_palette_action(PaletteAction::RunMlKemSweep);
+    assert!(app.show_ml_kem_modal);
+    assert_eq!(app.last_ml_kem_scorecard.as_ref().expect("ml-kem").rows.len(), 4);
+    send(&mut app, eframe::egui::Key::Escape, eframe::egui::Modifiers::NONE);
+    assert!(!app.show_ml_kem_modal);
+
     let _ = std::fs::remove_file(&tmp_db);
 }
 
@@ -732,4 +743,34 @@ fn fips_204_ml_dsa_parameter_sweep_verifies_rejection_bounds_and_exports() {
     assert!(csv.contains("ML-DSA-44"));
     assert!(csv.contains("ML-DSA-65"));
     assert!(csv.contains("ML-DSA-87"));
+}
+
+#[test]
+fn fips_203_ml_kem_parameter_sweep_verifies_margins_and_fo_rejection() {
+    let card = run_ml_kem_parameter_sweep(None, true, 2026);
+    assert_eq!(card.rows.len(), 4);
+    assert_eq!(card.rows[1].profile, MlKemProfile::MlKem512);
+    assert_eq!((card.rows[1].ek_bytes, card.rows[1].ct_bytes), (800, 768));
+    assert_eq!(card.rows[2].profile, MlKemProfile::MlKem768);
+    assert_eq!((card.rows[2].ek_bytes, card.rows[2].ct_bytes), (1184, 1088));
+    assert_eq!(card.rows[3].profile, MlKemProfile::MlKem1024);
+    assert_eq!((card.rows[3].ek_bytes, card.rows[3].ct_bytes), (1568, 1568));
+
+    for r in &card.rows {
+        assert!(r.decapsulation_exact);
+        assert!(r.fo_reencap_matched);
+        assert!(r.fo_tamper_rejected);
+        assert!(r.decision_margin_ratio > 0.5 && r.decision_margin_ratio <= 1.0);
+    }
+
+    let json = card.to_json_pretty().expect("serialize ml-kem json");
+    let parsed: MlKemParameterScorecard =
+        serde_json::from_str(&json).expect("roundtrip ml-kem json");
+    assert_eq!(parsed.rows.len(), 4);
+
+    let csv = card.to_csv();
+    assert_eq!(csv.lines().count(), 5);
+    assert!(csv.contains("ML-KEM-512"));
+    assert!(csv.contains("ML-KEM-768"));
+    assert!(csv.contains("ML-KEM-1024"));
 }

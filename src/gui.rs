@@ -25,7 +25,8 @@ use crate::plotter::{
     draw_scientific_plot, draw_surface_code_grid, PlotHThreshold, PlotSeries,
 };
 use crate::pqc_lattice::{
-    run_ml_dsa_parameter_sweep, run_ml_kem_lab, MlDsaParameterScorecard, MlKemProfile,
+    run_ml_dsa_parameter_sweep, run_ml_kem_lab, run_ml_kem_parameter_sweep,
+    MlDsaParameterScorecard, MlKemParameterScorecard, MlKemProfile,
 };
 use crate::qkd::{run_depolarizing_threshold_scorecard, DepolarizingThresholdScorecard};
 use crate::qudit::{run_qudit_lab, QuditPreset};
@@ -57,6 +58,9 @@ pub enum PaletteAction {
     RunMlDsaSweep,
     ExportMlDsaJson,
     ExportMlDsaCsv,
+    RunMlKemSweep,
+    ExportMlKemJson,
+    ExportMlKemCsv,
     OpenWorksetModal,
     QuickSaveF5,
     QuickLoadF9,
@@ -148,6 +152,24 @@ pub fn build_palette_entries() -> Vec<PaletteEntry> {
         PaletteAction::ExportMlDsaCsv,
     );
     push(
+        "PQC",
+        "Run FIPS 203 ML-KEM (512/768/1024) Noise & FO Sweep".to_string(),
+        "Compare Compress_{d_u,d_v} rounding error, decryption margin & FO implicit rejection across ML-KEM profiles".to_string(),
+        PaletteAction::RunMlKemSweep,
+    );
+    push(
+        "Export",
+        "Export: FIPS 203 ML-KEM Scorecard (.json)".to_string(),
+        "Write ML-KEM (ped16/512/768/1024) noise & FO scorecard to JSON".to_string(),
+        PaletteAction::ExportMlKemJson,
+    );
+    push(
+        "Export",
+        "Export: FIPS 203 ML-KEM Scorecard (.csv)".to_string(),
+        "Write ML-KEM (ped16/512/768/1024) noise & FO scorecard to CSV".to_string(),
+        PaletteAction::ExportMlKemCsv,
+    );
+    push(
         "Export",
         "Worksets & Portable .qworkset.json Modal".to_string(),
         "Manage SQLite WAL slots and portable SHA-256 JSON worksets".to_string(),
@@ -235,6 +257,8 @@ pub struct QuantaCryptApp {
     pub last_threshold_scorecard: Option<DepolarizingThresholdScorecard>,
     pub show_ml_dsa_modal: bool,
     pub last_ml_dsa_scorecard: Option<MlDsaParameterScorecard>,
+    pub show_ml_kem_modal: bool,
+    pub last_ml_kem_scorecard: Option<MlKemParameterScorecard>,
     pub slot_name_input: String,
     pub json_path_input: String,
     pub slot_list_cache: Vec<WorksetSlotSummary>,
@@ -294,6 +318,8 @@ impl QuantaCryptApp {
             last_threshold_scorecard: None,
             show_ml_dsa_modal: false,
             last_ml_dsa_scorecard: None,
+            show_ml_kem_modal: false,
+            last_ml_kem_scorecard: None,
             slot_name_input: "session_alpha".to_string(),
             json_path_input: "session_alpha.qworkset.json".to_string(),
             slot_list_cache,
@@ -348,6 +374,59 @@ impl QuantaCryptApp {
         }
         self.last_ml_dsa_scorecard
             .get_or_insert_with(|| run_ml_dsa_parameter_sweep(512, false, self.ws.seed))
+    }
+
+    pub fn ensure_ml_kem_scorecard(&mut self) -> &MlKemParameterScorecard {
+        if self.last_ml_kem_scorecard.is_none() {
+            self.last_ml_kem_scorecard = Some(run_ml_kem_parameter_sweep(None, true, self.ws.seed));
+        }
+        self.last_ml_kem_scorecard
+            .get_or_insert_with(|| run_ml_kem_parameter_sweep(None, true, self.ws.seed))
+    }
+
+    fn export_ml_kem_scorecard_dialog(&mut self, is_csv: bool) {
+        let card = self.ensure_ml_kem_scorecard().clone();
+        let (default_name, filter_lbl, ext, payload_res) = if is_csv {
+            (
+                "quantacrypt_ml_kem_scorecard.csv",
+                "CSV Table",
+                "csv",
+                Ok(card.to_csv()),
+            )
+        } else {
+            (
+                "quantacrypt_ml_kem_scorecard.json",
+                "JSON Scorecard",
+                "json",
+                card.to_json_pretty()
+                    .map_err(|e| format!("JSON serialize error: {e}")),
+            )
+        };
+        let payload = match payload_res {
+            Ok(txt) => txt,
+            Err(e) => {
+                self.status_banner = e;
+                return;
+            }
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(filter_lbl, &[ext])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            match std::fs::write(&path, payload) {
+                Ok(()) => {
+                    self.status_banner = format!(
+                        "Exported FIPS 203 ML-KEM scorecard ({}) to {}",
+                        ext.to_uppercase(),
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    self.status_banner = format!("ML-KEM export error: {e}");
+                }
+            }
+        }
     }
 
     fn export_ml_dsa_scorecard_dialog(&mut self, is_csv: bool) {
@@ -499,6 +578,22 @@ impl QuantaCryptApp {
             }
             PaletteAction::ExportMlDsaJson => self.export_ml_dsa_scorecard_dialog(false),
             PaletteAction::ExportMlDsaCsv => self.export_ml_dsa_scorecard_dialog(true),
+            PaletteAction::RunMlKemSweep => {
+                let card = run_ml_kem_parameter_sweep(None, true, self.ws.seed);
+                let exact_cnt = card.rows.iter().filter(|r| r.decapsulation_exact).count();
+                let fo_cnt = card.rows.iter().filter(|r| r.fo_tamper_rejected).count();
+                self.status_banner = format!(
+                    "ML-KEM sweep complete ({}/{} exact decaps, {}/{} FO tamper rejections).",
+                    exact_cnt,
+                    card.rows.len(),
+                    fo_cnt,
+                    card.rows.len()
+                );
+                self.last_ml_kem_scorecard = Some(card);
+                self.show_ml_kem_modal = true;
+            }
+            PaletteAction::ExportMlKemJson => self.export_ml_kem_scorecard_dialog(false),
+            PaletteAction::ExportMlKemCsv => self.export_ml_kem_scorecard_dialog(true),
             PaletteAction::OpenWorksetModal => {
                 self.refresh_slot_list();
                 self.show_workset_modal = true;
@@ -1135,6 +1230,9 @@ impl QuantaCryptApp {
                             }
                         });
                     ui.add(egui::Slider::new(&mut self.ws.c3_eta, 1..=20).text("Binomial Noise eta1")).on_hover_text("CBD_{eta1} width; decryption fails & FO implicit rejection triggers if max |e_dec| > q/4 = 832");
+                    if ui.small_button("FIPS 203 Parameter Sweep...").clicked() {
+                        self.execute_palette_action(PaletteAction::RunMlKemSweep);
+                    }
                 }
                 ModuleId::C4PqcSignatures => {
                     ui.horizontal_wrapped(|ui| {
@@ -2267,6 +2365,78 @@ impl QuantaCryptApp {
                 self.export_ml_dsa_scorecard_dialog(is_csv);
             }
         }
+        if self.show_ml_kem_modal {
+            let mut open = self.show_ml_kem_modal;
+            let mut rerun_req = false;
+            let mut export_req: Option<bool> = None;
+            let card_opt = self.last_ml_kem_scorecard.clone();
+            egui::Window::new("NIST FIPS 203 ML-KEM (512/768/1024) Noise & FO Scorecard")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(740.0)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    if let Some(card) = &card_opt {
+                        ui.label(
+                            RichText::new(format!(
+                                "Module-LWE over Z_3329[X]/(X^n+1) — Compress_{{d_u,d_v}} Noise, q/4 Margin & FO Implicit Rejection (seed={})",
+                                card.seed
+                            ))
+                            .strong(),
+                        );
+                        ui.separator();
+                        egui::Grid::new("ml_kem_scorecard_grid").striped(true).show(ui, |ui| {
+                            ui.strong("Profile");
+                            ui.strong("Cat");
+                            ui.strong("(n, k)");
+                            ui.strong("eta1/2");
+                            ui.strong("ek / ct (B)");
+                            ui.strong("Max |e|");
+                            ui.strong("Margin");
+                            ui.strong("Exact");
+                            ui.strong("FO Tamper");
+                            ui.end_row();
+                            for r in &card.rows {
+                                ui.label(&r.profile_code);
+                                ui.monospace(format!("{}", r.nist_category));
+                                ui.monospace(format!("({},{})", r.ring_n, r.rank_k));
+                                ui.monospace(format!("{}/{}", r.eta1, r.eta2));
+                                ui.monospace(format!("{}/{}", r.ek_bytes, r.ct_bytes));
+                                ui.monospace(format!("{}/{}", r.max_abs_decryption_noise, r.quarter_q_decision_bound));
+                                ui.monospace(format!("{:.1}%", r.decision_margin_ratio * 100.0));
+                                ui.monospace(if r.decapsulation_exact { "YES" } else { "FAIL" });
+                                ui.monospace(if r.fo_tamper_rejected { "REJECTED" } else { "FAIL" });
+                                ui.end_row();
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Re-Run Sweep").clicked() {
+                            rerun_req = true;
+                        }
+                        if ui.button("Export JSON...").clicked() {
+                            export_req = Some(false);
+                        }
+                        if ui.button("Export CSV...").clicked() {
+                            export_req = Some(true);
+                        }
+                        if ui.button("Close (Esc)").clicked() {
+                            self.show_ml_kem_modal = false;
+                        }
+                    });
+                });
+            if !open {
+                self.show_ml_kem_modal = false;
+            }
+            if rerun_req {
+                self.execute_palette_action(PaletteAction::RunMlKemSweep);
+            }
+            if let Some(is_csv) = export_req {
+                self.export_ml_kem_scorecard_dialog(is_csv);
+            }
+        }
     }
 
     pub fn ui_step(&mut self, ctx: &egui::Context) {
@@ -2298,6 +2468,8 @@ impl QuantaCryptApp {
         if esc_pressed {
             if self.cmd_palette_open {
                 self.cmd_palette_open = false;
+            } else if self.show_ml_kem_modal {
+                self.show_ml_kem_modal = false;
             } else if self.show_ml_dsa_modal {
                 self.show_ml_dsa_modal = false;
             } else if self.show_threshold_modal {

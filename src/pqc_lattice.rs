@@ -89,6 +89,34 @@ impl MlKemProfile {
             Self::MlKem1024 => (11, 5),
         }
     }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Pedagogical16 => "ped16",
+            Self::MlKem512 => "ML-KEM-512",
+            Self::MlKem768 => "ML-KEM-768",
+            Self::MlKem1024 => "ML-KEM-1024",
+        }
+    }
+
+    pub fn nist_category(self) -> u8 {
+        match self {
+            Self::Pedagogical16 => 0,
+            Self::MlKem512 => 1,
+            Self::MlKem768 => 3,
+            Self::MlKem1024 => 5,
+        }
+    }
+
+    /// FIPS 203 Table 2 encapsulation key (`ek`) and ciphertext (`ct`) byte sizes.
+    pub fn key_and_ciphertext_bytes(self) -> (usize, usize) {
+        match self {
+            Self::Pedagogical16 => (40, 36),
+            Self::MlKem512 => (800, 768),
+            Self::MlKem768 => (1184, 1088),
+            Self::MlKem1024 => (1568, 1568),
+        }
+    }
 }
 
 /// FIPS 203 Section 4.2.1 lossy integer compression `Compress_d(x) = round((2^d / q) * x) mod 2^d`.
@@ -892,6 +920,143 @@ pub fn run_ml_dsa_parameter_sweep(
         trials_per_profile: trials,
         tamper_tested: tamper_message,
         seed,
+        rows,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MlKemSweepRow {
+    pub profile: MlKemProfile,
+    pub profile_code: String,
+    pub nist_category: u8,
+    pub ring_n: usize,
+    pub rank_k: usize,
+    pub eta1: usize,
+    pub eta2: usize,
+    pub compress_du: u32,
+    pub compress_dv: u32,
+    pub ek_bytes: usize,
+    pub ct_bytes: usize,
+    pub max_abs_compression_noise: i32,
+    pub max_abs_decryption_noise: i32,
+    pub rms_decryption_noise: f64,
+    pub quarter_q_decision_bound: i32,
+    pub decision_margin_ratio: f64,
+    pub bit_mismatches: usize,
+    pub decapsulation_exact: bool,
+    pub fo_reencap_matched: bool,
+    pub fo_tamper_rejected: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MlKemParameterScorecard {
+    pub schema_version: String,
+    pub seed: u64,
+    pub tamper_checked: bool,
+    pub rows: Vec<MlKemSweepRow>,
+}
+
+impl MlKemParameterScorecard {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "profile_code,nist_category,ring_n,rank_k,eta1,eta2,compress_du,compress_dv,ek_bytes,ct_bytes,max_abs_compression_noise,max_abs_decryption_noise,rms_decryption_noise,quarter_q_decision_bound,decision_margin_ratio,bit_mismatches,decapsulation_exact,fo_reencap_matched,fo_tamper_rejected\n",
+        );
+        for r in &self.rows {
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{},{},{},{:.4},{},{:.4},{},{},{},{}\n",
+                r.profile_code,
+                r.nist_category,
+                r.ring_n,
+                r.rank_k,
+                r.eta1,
+                r.eta2,
+                r.compress_du,
+                r.compress_dv,
+                r.ek_bytes,
+                r.ct_bytes,
+                r.max_abs_compression_noise,
+                r.max_abs_decryption_noise,
+                r.rms_decryption_noise,
+                r.quarter_q_decision_bound,
+                r.decision_margin_ratio,
+                r.bit_mismatches,
+                r.decapsulation_exact,
+                r.fo_reencap_matched,
+                r.fo_tamper_rejected,
+            ));
+        }
+        out
+    }
+}
+
+pub fn run_ml_kem_profile_sweep_row(
+    profile: MlKemProfile,
+    eta1_override: Option<usize>,
+    check_tamper: bool,
+    seed: u64,
+) -> MlKemSweepRow {
+    let eta1 = eta1_override
+        .unwrap_or_else(|| profile.default_eta1())
+        .clamp(1, 24);
+    let eta2 = profile.default_eta2();
+    let prof_seed = seed ^ ((profile.nist_category() as u64 + 1) * 0x517C_C1B7);
+    let rep = run_ml_kem_lab_params(profile, eta1, eta2, false, prof_seed);
+    let (ek_bytes, ct_bytes) = profile.key_and_ciphertext_bytes();
+    let bound = rep.quarter_q_decision_bound.max(1) as f64;
+    let decision_margin_ratio =
+        ((bound - rep.max_abs_decryption_noise as f64) / bound).clamp(-1.0, 1.0);
+    let fo_tamper_rejected = if check_tamper {
+        let tam = run_ml_kem_lab_params(profile, eta1, eta2, true, prof_seed);
+        !tam.fo_reencap_matched
+            && tam.fo_implicit_rejection_used
+            && tam.sender_shared_secret_hex != tam.receiver_shared_secret_hex
+    } else {
+        false
+    };
+
+    MlKemSweepRow {
+        profile,
+        profile_code: profile.code().to_string(),
+        nist_category: profile.nist_category(),
+        ring_n: rep.ring_n,
+        rank_k: rep.rank_k,
+        eta1: rep.noise_eta1,
+        eta2: rep.noise_eta2,
+        compress_du: rep.compress_du,
+        compress_dv: rep.compress_dv,
+        ek_bytes,
+        ct_bytes,
+        max_abs_compression_noise: rep.max_abs_compression_noise,
+        max_abs_decryption_noise: rep.max_abs_decryption_noise,
+        rms_decryption_noise: rep.rms_decryption_noise,
+        quarter_q_decision_bound: rep.quarter_q_decision_bound,
+        decision_margin_ratio,
+        bit_mismatches: rep.bit_mismatches,
+        decapsulation_exact: rep.decapsulation_exact,
+        fo_reencap_matched: rep.fo_reencap_matched,
+        fo_tamper_rejected,
+    }
+}
+
+/// Evaluates all 4 NIST FIPS 203 ML-KEM profiles (`ped16`, `ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024`)
+/// for decryption-noise margins, compression rounding noise, and optional FO implicit-rejection security.
+pub fn run_ml_kem_parameter_sweep(
+    eta1_override: Option<usize>,
+    check_tamper: bool,
+    seed: u64,
+) -> MlKemParameterScorecard {
+    let rows = MlKemProfile::ALL
+        .iter()
+        .map(|&p| run_ml_kem_profile_sweep_row(p, eta1_override, check_tamper, seed))
+        .collect();
+    MlKemParameterScorecard {
+        schema_version: "quantacrypt_ml_kem_scorecard_v1".to_string(),
+        seed,
+        tamper_checked: check_tamper,
         rows,
     }
 }

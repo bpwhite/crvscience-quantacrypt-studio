@@ -23,7 +23,8 @@ use quantacrypt_studio::curriculum::ModuleId;
 use quantacrypt_studio::gui::{render_headless_screenshot, QuantaCryptApp};
 use quantacrypt_studio::icon::app_icon_data;
 use quantacrypt_studio::pqc_lattice::{
-    run_ml_dsa_parameter_sweep, run_ml_dsa_profile_lab, run_ml_kem_lab, MlDsaProfile, MlKemProfile,
+    run_ml_dsa_parameter_sweep, run_ml_dsa_profile_lab, run_ml_kem_parameter_sweep,
+    run_ml_kem_profile_sweep_row, MlDsaProfile, MlKemParameterScorecard, MlKemProfile,
 };
 use quantacrypt_studio::qkd::{
     run_depolarizing_threshold_scorecard, simulate_b92, simulate_bb84, simulate_e91,
@@ -109,15 +110,25 @@ enum Commands {
         #[arg(long)]
         iterations: Option<usize>,
     },
-    /// Run NIST FIPS 203 ML-KEM negacyclic polynomial ring encapsulation/decapsulation demo
+    /// Run NIST FIPS 203 ML-KEM negacyclic polynomial ring encapsulation/decapsulation & FO noise sweep
     MlKemDemo {
-        /// Profile: `ped16`, `512`, `768`, or `1024`
+        /// Profile: `ped16`, `512`, `768`, `1024`, or `all`
         #[arg(long, default_value = "768")]
         profile: String,
-        #[arg(long, default_value_t = 2)]
-        eta: usize,
+        /// Optional CBD_eta1 override (defaults to FIPS 203 Table 2: eta1=3 for 512, eta1=2 for 768/1024)
+        #[arg(long)]
+        eta: Option<usize>,
+        /// Verify Fujisaki-Okamoto (FO) implicit rejection on tampered ciphertexts
+        #[arg(long)]
+        tamper: bool,
         #[arg(long, default_value_t = 2026)]
         seed: u64,
+        /// Output format: table, json, or csv
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional path to write JSON or CSV output
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Run high-dimensional qudit (`d = 2..8`) entanglement & QKD capacity benchmark
     QuditBench {
@@ -318,24 +329,90 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     rep.target_success_prob * 100.0
                 );
             }
-            Commands::MlKemDemo { profile, eta, seed } => {
-                let prof = match profile.as_str() {
-                    "ped16" => MlKemProfile::Pedagogical16,
-                    "512" => MlKemProfile::MlKem512,
-                    "1024" => MlKemProfile::MlKem1024,
-                    _ => MlKemProfile::MlKem768,
+            Commands::MlKemDemo {
+                profile,
+                eta,
+                tamper,
+                seed,
+                format,
+                out,
+            } => {
+                let card = match profile.to_ascii_lowercase().as_str() {
+                    "all" => run_ml_kem_parameter_sweep(eta, tamper, seed),
+                    other => {
+                        let prof = match other {
+                            "ped16" => MlKemProfile::Pedagogical16,
+                            "512" | "ml-kem-512" => MlKemProfile::MlKem512,
+                            "1024" | "ml-kem-1024" => MlKemProfile::MlKem1024,
+                            _ => MlKemProfile::MlKem768,
+                        };
+                        MlKemParameterScorecard {
+                            schema_version: "quantacrypt_ml_kem_scorecard_v1".to_string(),
+                            seed,
+                            tamper_checked: tamper,
+                            rows: vec![run_ml_kem_profile_sweep_row(prof, eta, tamper, seed)],
+                        }
+                    }
                 };
-                let rep = run_ml_kem_lab(prof, eta, seed);
-                println!("=== NIST FIPS 203 ML-KEM Lattice Demo ===");
-                println!(
-                    "Profile: {} | Max |e_dec| = {} / {} | Bit Mismatches = {} | Exact = {}",
-                    prof.label(),
-                    rep.max_abs_decryption_noise,
-                    rep.quarter_q_decision_bound,
-                    rep.bit_mismatches,
-                    rep.decapsulation_exact
-                );
-                println!("Shared Secret SHA-256: {}", rep.sender_shared_secret_hex);
+                let text = match format.to_ascii_lowercase().as_str() {
+                    "json" => card.to_json_pretty()?,
+                    "csv" => card.to_csv(),
+                    "table" => {
+                        let mut buf = format!(
+                            "=== NIST FIPS 203 ML-KEM Decryption-Noise & FO Scorecard (tamper={}, seed={}) ===\n\
+                             {:<11} {:>3} {:>4} {:>5} {:>6} {:>6} {:>7} {:>7} {:>6} {:>6}\n",
+                            card.tamper_checked,
+                            card.seed,
+                            "Profile",
+                            "Cat",
+                            "(n,k)",
+                            "eta1/2",
+                            "ek(B)",
+                            "ct(B)",
+                            "Max|e|",
+                            "Margin",
+                            "Exact",
+                            "FO_Rej"
+                        );
+                        for r in &card.rows {
+                            buf.push_str(&format!(
+                                "{:<11} {:>3} ({},{}) {:>2}/{:<2} {:>6} {:>6} {:>3}/{:<3} {:>6.1}% {:>6} {:>6}\n",
+                                r.profile_code,
+                                r.nist_category,
+                                r.ring_n,
+                                r.rank_k,
+                                r.eta1,
+                                r.eta2,
+                                r.ek_bytes,
+                                r.ct_bytes,
+                                r.max_abs_decryption_noise,
+                                r.quarter_q_decision_bound,
+                                r.decision_margin_ratio * 100.0,
+                                if r.decapsulation_exact { "YES" } else { "FAIL" },
+                                if !card.tamper_checked {
+                                    "SKIP"
+                                } else if r.fo_tamper_rejected {
+                                    "PASS"
+                                } else {
+                                    "FAIL"
+                                }
+                            ));
+                        }
+                        buf
+                    }
+                    other => {
+                        return Err(format!("Unsupported format '{other}'; expected table, json, or csv").into());
+                    }
+                };
+                if let Some(path) = out {
+                    fs::write(&path, &text)?;
+                    println!(
+                        "Wrote ML-KEM scorecard ({format}) to {}",
+                        path.display()
+                    );
+                } else {
+                    println!("{text}");
+                }
             }
             Commands::QuditBench { dimension } => {
                 let rep = run_qudit_lab(dimension, QuditPreset::BellMaximallyEntangledPair, 0, 0);
