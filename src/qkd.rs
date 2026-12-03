@@ -609,3 +609,152 @@ pub fn run_depolarizing_threshold_scorecard(
         rows,
     }
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FiniteKeyQkdRow {
+    pub sifted_block_size: usize,
+    pub pe_sample_bits: usize,
+    pub raw_key_bits: usize,
+    pub serfling_mu: f64,
+    pub phase_qber_upper: f64,
+    pub ec_leakage_bits: f64,
+    pub finite_secret_key_bits: usize,
+    pub finite_key_rate: f64,
+    pub asymptotic_rate_ratio: f64,
+    pub e91_expected_chsh_s: f64,
+    pub e91_chsh_sigma: f64,
+    pub e91_bell_z_score: f64,
+    pub e91_tsirelson_ratio: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FiniteKeyQkdAudit {
+    pub qber: f64,
+    pub eps_sec: f64,
+    pub eps_cor: f64,
+    pub ec_efficiency_f: f64,
+    pub ideal_shor_preskill_rate: f64,
+    pub realistic_asymptotic_rate: f64,
+    pub min_sifted_block_for_positive_key: Option<usize>,
+    pub rows: Vec<FiniteKeyQkdRow>,
+}
+
+impl FiniteKeyQkdAudit {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "sifted_block_size,pe_sample_bits,raw_key_bits,serfling_mu,phase_qber_upper,ec_leakage_bits,finite_secret_key_bits,finite_key_rate,asymptotic_rate_ratio,e91_expected_chsh_s,e91_chsh_sigma,e91_bell_z_score,e91_tsirelson_ratio\n",
+        );
+        for r in &self.rows {
+            out.push_str(&format!(
+                "{},{},{},{:.6},{:.6},{:.2},{},{:.6},{:.4},{:.5},{:.5},{:.2},{:.4}\n",
+                r.sifted_block_size,
+                r.pe_sample_bits,
+                r.raw_key_bits,
+                r.serfling_mu,
+                r.phase_qber_upper,
+                r.ec_leakage_bits,
+                r.finite_secret_key_bits,
+                r.finite_key_rate,
+                r.asymptotic_rate_ratio,
+                r.e91_expected_chsh_s,
+                r.e91_chsh_sigma,
+                r.e91_bell_z_score,
+                r.e91_tsirelson_ratio,
+            ));
+        }
+        out
+    }
+}
+
+/// Computes Tomamichel-Lim-Gisin-Renner (Nature Commun. 2012) finite-key BB84 secret-key lengths
+/// with Serfling parameter-estimation fluctuation `mu`, Cascade reconciliation overhead `f_EC = 1.16`,
+/// and E91 CHSH Bell-violation statistical significance `Z_S = (|S| - 2) / sigma_S`.
+pub fn run_finite_key_qkd_audit(qber: f64, eps_sec: f64) -> FiniteKeyQkdAudit {
+    let q = qber.clamp(0.0, 0.5);
+    let e_sec = eps_sec.clamp(1e-18, 1e-2);
+    let e_cor = (e_sec * 1e-2).clamp(1e-20, 1e-4);
+    let e_pe = (e_sec * 0.25).clamp(1e-20, 1e-2);
+    let f_ec = 1.16_f64;
+
+    let h2_q = binary_entropy(q);
+    let ideal_shor_preskill_rate = (1.0 - 2.0 * h2_q).max(0.0);
+    let realistic_asymptotic_rate = (1.0 - (1.0 + f_ec) * h2_q).max(0.0);
+    let pa_penalty = 6.0 * (21.0 / e_sec).log2() + (2.0 / e_cor).log2();
+
+    let tsirelson = 2.0 * std::f64::consts::SQRT_2;
+    let visibility = (1.0 - 2.0 * q).clamp(0.0, 1.0);
+    let e91_s = tsirelson * visibility;
+
+    let block_sizes = [
+        1_000usize,
+        5_000,
+        10_000,
+        50_000,
+        100_000,
+        1_000_000,
+        10_000_000,
+    ];
+
+    let mut rows = Vec::with_capacity(block_sizes.len());
+    let mut min_positive = None;
+
+    for &n_sift in &block_sizes {
+        let k = ((n_sift as f64) * 0.20).round().max(100.0) as usize;
+        let m = n_sift.saturating_sub(k).max(1);
+        let kf = k as f64;
+        let mf = m as f64;
+        let mu = (((mf + kf) * (kf + 1.0) / (mf * kf * kf)) * (2.0 / e_pe).ln()).sqrt();
+        let q_upper = (q + mu).min(0.5);
+        let leak_ec = mf * f_ec * h2_q;
+        let raw_secret = mf * (1.0 - binary_entropy(q_upper)) - leak_ec - pa_penalty;
+        let secret_bits = if raw_secret > 0.0 {
+            raw_secret.floor() as usize
+        } else {
+            0
+        };
+        let finite_rate = (secret_bits as f64) / (n_sift as f64);
+        let asymp_ratio = if realistic_asymptotic_rate > 1e-9 {
+            (finite_rate / realistic_asymptotic_rate).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if secret_bits > 0 && min_positive.is_none() {
+            min_positive = Some(n_sift);
+        }
+
+        let pairs_per_corr = ((n_sift as f64) * 0.25).max(1.0);
+        let chsh_sigma = 4.0 / pairs_per_corr.sqrt();
+        let bell_z = (e91_s - 2.0) / chsh_sigma;
+
+        rows.push(FiniteKeyQkdRow {
+            sifted_block_size: n_sift,
+            pe_sample_bits: k,
+            raw_key_bits: m,
+            serfling_mu: mu,
+            phase_qber_upper: q_upper,
+            ec_leakage_bits: leak_ec,
+            finite_secret_key_bits: secret_bits,
+            finite_key_rate: finite_rate,
+            asymptotic_rate_ratio: asymp_ratio,
+            e91_expected_chsh_s: e91_s,
+            e91_chsh_sigma: chsh_sigma,
+            e91_bell_z_score: bell_z,
+            e91_tsirelson_ratio: e91_s / tsirelson,
+        });
+    }
+
+    FiniteKeyQkdAudit {
+        qber: q,
+        eps_sec: e_sec,
+        eps_cor: e_cor,
+        ec_efficiency_f: f_ec,
+        ideal_shor_preskill_rate,
+        realistic_asymptotic_rate,
+        min_sifted_block_for_positive_key: min_positive,
+        rows,
+    }
+}

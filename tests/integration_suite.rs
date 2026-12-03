@@ -774,3 +774,40 @@ fn fips_203_ml_kem_parameter_sweep_verifies_margins_and_fo_rejection() {
     assert!(csv.contains("ML-KEM-768"));
     assert!(csv.contains("ML-KEM-1024"));
 }
+
+#[test]
+fn finite_key_qkd_audit_converges_monotonically_and_rejects_above_shor_preskill_bound() {
+    use quantacrypt_studio::qkd::{run_finite_key_qkd_audit, FiniteKeyQkdAudit};
+
+    let audit = run_finite_key_qkd_audit(0.03, 1e-10);
+    assert_eq!(audit.rows.len(), 7);
+    assert!(audit.ideal_shor_preskill_rate > audit.realistic_asymptotic_rate);
+    assert!(audit.realistic_asymptotic_rate > 0.50);
+    assert!(audit.min_sifted_block_for_positive_key.is_some());
+
+    // Serfling fluctuation shrinks monotonically and finite-key rate approaches asymptotic rate as N grows
+    for pair in audit.rows.windows(2) {
+        assert!(pair[1].serfling_mu < pair[0].serfling_mu);
+        assert!(pair[1].finite_key_rate >= pair[0].finite_key_rate);
+        assert!(pair[1].e91_bell_z_score > pair[0].e91_bell_z_score);
+    }
+    let largest = audit.rows.last().expect("largest block row");
+    assert!(largest.finite_secret_key_bits > 0);
+    assert!(largest.asymptotic_rate_ratio > 0.70);
+    assert!(largest.e91_expected_chsh_s > 2.5);
+    assert!(largest.e91_bell_z_score > 10.0);
+
+    // Above 11% QBER, finite-key extraction must yield 0 secret bits at all block sizes
+    let insecure = run_finite_key_qkd_audit(0.12, 1e-10);
+    assert_eq!(insecure.ideal_shor_preskill_rate, 0.0);
+    assert_eq!(insecure.min_sifted_block_for_positive_key, None);
+    assert!(insecure.rows.iter().all(|r| r.finite_secret_key_bits == 0));
+
+    let json = audit.to_json_pretty().expect("serialize finite-key json");
+    let parsed: FiniteKeyQkdAudit =
+        serde_json::from_str(&json).expect("roundtrip finite-key json");
+    assert_eq!(parsed.rows.len(), 7);
+    let csv = audit.to_csv();
+    assert_eq!(csv.lines().count(), 8);
+    assert!(csv.contains("sifted_block_size,pe_sample_bits"));
+}

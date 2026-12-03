@@ -49,7 +49,8 @@
 | `--headless-screenshot <PNG>` | Render 1600x1000 offscreen GPU PNG screenshot and exit | Off |
 | `--screenshot-view <1..4>` | Headless preset (`1` `I1`, `2` `K1`, `3` `C3`, `4` `Q2`) | `1` |
 | `run-qasm <PATH> [--shots 1024] [--seed 2026] [--json-out <PATH>]` | Parse and run OpenQASM 2.0 circuit headlessly (with optional JSON measurement report) | — |
-| `simulate-qkd [--protocol bb84\|e91\|b92] [--pulses 2048] [--eve 0.0] [--seed 2026]` | Headless QKD simulation & Cascade / Toeplitz report | — |
+| `simulate-qkd [--protocol bb84\|e91\|b92] [--pulses 2048] [--eve 0.0] [--seed 2026] [--json-out <PATH>]` | Headless QKD simulation & Cascade / Toeplitz report (with optional JSON output) | — |
+| `qkd-finite-key [--qber 0.03] [--eps-sec 1e-10] [--format table\|json\|csv] [--out <PATH>]` | Tomamichel-Scarani-Renner finite-key BB84 secret-key lengths (`10^3..10^7`) & E91 CHSH Bell margin audit | `table` |
 | `shor-factor [--modulus 35] [--base 2] [--counting-qubits 8]` | Coherent inverse-QFT period finding & factorization | — |
 | `grover-search [--key-bits 8] [--secret-key 173] [--iterations]` | Amplitude amplification search probability report | — |
 | `ml-kem-demo [--profile ped16\|512\|768\|1024\|all] [--eta N] [--tamper] [--format table\|json\|csv] [--out <PATH>]` | FIPS 203 ML-KEM decryption-noise margin, key/ciphertext byte sizes & FO implicit-rejection sweep | `768` / `table` |
@@ -76,7 +77,7 @@ cargo run --release
 Observed `--all-targets` verification (`cargo test --release`):
 - `src\lib.rs`: `0 passed; 0 failed`
 - `src\main.rs`: `0 passed; 0 failed`
-- `tests\integration_suite.rs`: `29 passed; 0 failed` (zero warnings; verifies NIST FIPS 180-4 SHA-256 vectors, OpenQASM roundtrips/bounds, density-matrix reduced entropy, high-dim qudit Weyl residuals, Shor/Grover convergence, A3 Max-Cut bin 10, BB84 leaked-parity privacy amplification bound, ML-KEM-512 `(eta_1 = 3, eta_2 = 2)` compression noise + FO implicit rejection, FIPS 203 ML-KEM (`512/768/1024`) decryption-margin & FO sweep scorecard, FIPS 204 ML-DSA (`44/65/87`) rejection-sampling scorecard + tamper detection, QKD/surface-code depolarizing-noise threshold scorecard, and headless GUI `Ctrl+K` palette & hotkey navigation).
+- `tests\integration_suite.rs`: `30 passed; 0 failed` (zero warnings; verifies NIST FIPS 180-4 SHA-256 vectors, OpenQASM roundtrips/bounds, density-matrix reduced entropy, high-dim qudit Weyl residuals, Shor/Grover convergence, A3 Max-Cut bin 10, BB84 leaked-parity privacy amplification bound, Tomamichel-Scarani-Renner finite-key BB84 secret-key convergence & E91 CHSH Bell margin audit, ML-KEM-512 `(eta_1 = 3, eta_2 = 2)` compression noise + FO implicit rejection, FIPS 203 ML-KEM (`512/768/1024`) decryption-margin & FO sweep scorecard, FIPS 204 ML-DSA (`44/65/87`) rejection-sampling scorecard + tamper detection, QKD/surface-code depolarizing-noise threshold scorecard, and headless GUI `Ctrl+K` palette & hotkey navigation).
 
 ## Documentation
 

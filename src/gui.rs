@@ -28,7 +28,10 @@ use crate::pqc_lattice::{
     run_ml_dsa_parameter_sweep, run_ml_kem_lab, run_ml_kem_parameter_sweep,
     MlDsaParameterScorecard, MlKemParameterScorecard, MlKemProfile,
 };
-use crate::qkd::{run_depolarizing_threshold_scorecard, DepolarizingThresholdScorecard};
+use crate::qkd::{
+    run_depolarizing_threshold_scorecard, run_finite_key_qkd_audit, DepolarizingThresholdScorecard,
+    FiniteKeyQkdAudit,
+};
 use crate::qudit::{run_qudit_lab, QuditPreset};
 use crate::statevector::{GateOp, QuantumCircuit, Statevector};
 use crate::stochastic_sim::{
@@ -61,6 +64,9 @@ pub enum PaletteAction {
     RunMlKemSweep,
     ExportMlKemJson,
     ExportMlKemCsv,
+    RunQkdFiniteKeyAudit,
+    ExportQkdFiniteKeyJson,
+    ExportQkdFiniteKeyCsv,
     OpenWorksetModal,
     QuickSaveF5,
     QuickLoadF9,
@@ -170,6 +176,24 @@ pub fn build_palette_entries() -> Vec<PaletteEntry> {
         PaletteAction::ExportMlKemCsv,
     );
     push(
+        "QKD",
+        "Run Finite-Key QKD Security & E91 CHSH Bell Margin Audit".to_string(),
+        "Compute Tomamichel-Scarani-Renner finite-key BB84 secret-key lengths (1e3..1e7) & E91 Bell Z-score".to_string(),
+        PaletteAction::RunQkdFiniteKeyAudit,
+    );
+    push(
+        "Export",
+        "Export: Finite-Key QKD Security Audit (.json)".to_string(),
+        "Write Tomamichel-Scarani-Renner finite-key QKD & E91 CHSH audit to JSON".to_string(),
+        PaletteAction::ExportQkdFiniteKeyJson,
+    );
+    push(
+        "Export",
+        "Export: Finite-Key QKD Security Audit (.csv)".to_string(),
+        "Write Tomamichel-Scarani-Renner finite-key QKD & E91 CHSH audit to CSV".to_string(),
+        PaletteAction::ExportQkdFiniteKeyCsv,
+    );
+    push(
         "Export",
         "Worksets & Portable .qworkset.json Modal".to_string(),
         "Manage SQLite WAL slots and portable SHA-256 JSON worksets".to_string(),
@@ -259,6 +283,8 @@ pub struct QuantaCryptApp {
     pub last_ml_dsa_scorecard: Option<MlDsaParameterScorecard>,
     pub show_ml_kem_modal: bool,
     pub last_ml_kem_scorecard: Option<MlKemParameterScorecard>,
+    pub show_qkd_finite_key_modal: bool,
+    pub last_qkd_finite_key_audit: Option<FiniteKeyQkdAudit>,
     pub slot_name_input: String,
     pub json_path_input: String,
     pub slot_list_cache: Vec<WorksetSlotSummary>,
@@ -320,6 +346,8 @@ impl QuantaCryptApp {
             last_ml_dsa_scorecard: None,
             show_ml_kem_modal: false,
             last_ml_kem_scorecard: None,
+            show_qkd_finite_key_modal: false,
+            last_qkd_finite_key_audit: None,
             slot_name_input: "session_alpha".to_string(),
             json_path_input: "session_alpha.qworkset.json".to_string(),
             slot_list_cache,
@@ -382,6 +410,61 @@ impl QuantaCryptApp {
         }
         self.last_ml_kem_scorecard
             .get_or_insert_with(|| run_ml_kem_parameter_sweep(None, true, self.ws.seed))
+    }
+
+    pub fn ensure_qkd_finite_key_audit(&mut self) -> &FiniteKeyQkdAudit {
+        let qber = (0.25 * self.ws.k1_eve_rate + self.ws.k1_channel_noise).clamp(0.0, 0.15);
+        if self.last_qkd_finite_key_audit.is_none() {
+            self.last_qkd_finite_key_audit = Some(run_finite_key_qkd_audit(qber, 1e-10));
+        }
+        self.last_qkd_finite_key_audit
+            .get_or_insert_with(|| run_finite_key_qkd_audit(qber, 1e-10))
+    }
+
+    fn export_qkd_finite_key_dialog(&mut self, is_csv: bool) {
+        let audit = self.ensure_qkd_finite_key_audit().clone();
+        let (default_name, filter_lbl, ext, payload_res) = if is_csv {
+            (
+                "quantacrypt_qkd_finite_key_audit.csv",
+                "CSV Table",
+                "csv",
+                Ok(audit.to_csv()),
+            )
+        } else {
+            (
+                "quantacrypt_qkd_finite_key_audit.json",
+                "JSON Audit",
+                "json",
+                audit
+                    .to_json_pretty()
+                    .map_err(|e| format!("JSON serialize error: {e}")),
+            )
+        };
+        let payload = match payload_res {
+            Ok(txt) => txt,
+            Err(e) => {
+                self.status_banner = e;
+                return;
+            }
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(filter_lbl, &[ext])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            match std::fs::write(&path, payload) {
+                Ok(()) => {
+                    self.status_banner = format!(
+                        "Exported Finite-Key QKD audit ({}) to {}",
+                        ext.to_ascii_uppercase(),
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    self.status_banner = format!("Finite-Key QKD export error: {e}");
+                }
+            }
+        }
     }
 
     fn export_ml_kem_scorecard_dialog(&mut self, is_csv: bool) {
@@ -594,6 +677,20 @@ impl QuantaCryptApp {
             }
             PaletteAction::ExportMlKemJson => self.export_ml_kem_scorecard_dialog(false),
             PaletteAction::ExportMlKemCsv => self.export_ml_kem_scorecard_dialog(true),
+            PaletteAction::RunQkdFiniteKeyAudit => {
+                let qber = (0.25 * self.ws.k1_eve_rate + self.ws.k1_channel_noise).clamp(0.0, 0.15);
+                let audit = run_finite_key_qkd_audit(qber, 1e-10);
+                self.status_banner = format!(
+                    "Finite-key QKD audit (QBER={:.2}%, asymp={:.4}, min N_sift={:?}).",
+                    audit.qber * 100.0,
+                    audit.realistic_asymptotic_rate,
+                    audit.min_sifted_block_for_positive_key
+                );
+                self.last_qkd_finite_key_audit = Some(audit);
+                self.show_qkd_finite_key_modal = true;
+            }
+            PaletteAction::ExportQkdFiniteKeyJson => self.export_qkd_finite_key_dialog(false),
+            PaletteAction::ExportQkdFiniteKeyCsv => self.export_qkd_finite_key_dialog(true),
             PaletteAction::OpenWorksetModal => {
                 self.refresh_slot_list();
                 self.show_workset_modal = true;
@@ -2437,6 +2534,84 @@ impl QuantaCryptApp {
                 self.export_ml_kem_scorecard_dialog(is_csv);
             }
         }
+
+        if self.show_qkd_finite_key_modal {
+            let mut open = self.show_qkd_finite_key_modal;
+            let mut rerun_req = false;
+            let mut export_req: Option<bool> = None;
+            let audit_opt = self.last_qkd_finite_key_audit.clone();
+            egui::Window::new("Tomamichel-Scarani-Renner Finite-Key QKD & E91 CHSH Audit")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(720.0)
+                .show(ctx, |ui| {
+                    if let Some(audit) = &audit_opt {
+                        ui.label(
+                            RichText::new(format!(
+                                "QBER = {:.2}% | eps_sec = {:.1e} | f_EC = {:.2} | Ideal Shor-Preskill = {:.4} | Realistic Asymp = {:.4} | Min N_sift = {:?}",
+                                audit.qber * 100.0,
+                                audit.eps_sec,
+                                audit.ec_efficiency_f,
+                                audit.ideal_shor_preskill_rate,
+                                audit.realistic_asymptotic_rate,
+                                audit.min_sifted_block_for_positive_key
+                            ))
+                            .strong(),
+                        );
+                        ui.separator();
+                        egui::Grid::new("qkd_finite_key_grid")
+                            .striped(true)
+                            .min_col_width(68.0)
+                            .show(ui, |ui| {
+                                ui.strong("N_sift");
+                                ui.strong("Serf mu");
+                                ui.strong("Q_upper");
+                                ui.strong("Key Bits");
+                                ui.strong("Fin Rate");
+                                ui.strong("Asymp %");
+                                ui.strong("CHSH |S|");
+                                ui.strong("Bell Z");
+                                ui.end_row();
+                                for r in &audit.rows {
+                                    ui.monospace(format!("{}", r.sifted_block_size));
+                                    ui.monospace(format!("{:.4}", r.serfling_mu));
+                                    ui.monospace(format!("{:.4}", r.phase_qber_upper));
+                                    ui.monospace(format!("{}", r.finite_secret_key_bits));
+                                    ui.monospace(format!("{:.5}", r.finite_key_rate));
+                                    ui.monospace(format!("{:.1}%", r.asymptotic_rate_ratio * 100.0));
+                                    ui.monospace(format!("{:.4}", r.e91_expected_chsh_s));
+                                    ui.monospace(format!("{:.1}", r.e91_bell_z_score));
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Re-run at Current QBER").clicked() {
+                            rerun_req = true;
+                        }
+                        if ui.button("Export JSON").clicked() {
+                            export_req = Some(false);
+                        }
+                        if ui.button("Export CSV").clicked() {
+                            export_req = Some(true);
+                        }
+                        if ui.button("Close (Esc)").clicked() {
+                            self.show_qkd_finite_key_modal = false;
+                        }
+                    });
+                });
+            if !open {
+                self.show_qkd_finite_key_modal = false;
+            }
+            if rerun_req {
+                self.execute_palette_action(PaletteAction::RunQkdFiniteKeyAudit);
+            }
+            if let Some(is_csv) = export_req {
+                self.export_qkd_finite_key_dialog(is_csv);
+            }
+        }
     }
 
     pub fn ui_step(&mut self, ctx: &egui::Context) {
@@ -2468,6 +2643,8 @@ impl QuantaCryptApp {
         if esc_pressed {
             if self.cmd_palette_open {
                 self.cmd_palette_open = false;
+            } else if self.show_qkd_finite_key_modal {
+                self.show_qkd_finite_key_modal = false;
             } else if self.show_ml_kem_modal {
                 self.show_ml_kem_modal = false;
             } else if self.show_ml_dsa_modal {

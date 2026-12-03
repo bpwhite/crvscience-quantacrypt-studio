@@ -27,7 +27,8 @@ use quantacrypt_studio::pqc_lattice::{
     run_ml_kem_profile_sweep_row, MlDsaProfile, MlKemParameterScorecard, MlKemProfile,
 };
 use quantacrypt_studio::qkd::{
-    run_depolarizing_threshold_scorecard, simulate_b92, simulate_bb84, simulate_e91,
+    run_depolarizing_threshold_scorecard, run_finite_key_qkd_audit, simulate_b92, simulate_bb84,
+    simulate_e91,
 };
 use quantacrypt_studio::qudit::{run_qudit_lab, QuditPreset};
 use quantacrypt_studio::statevector::{QuantumCircuit, Statevector};
@@ -91,6 +92,9 @@ enum Commands {
         eve: f64,
         #[arg(long, default_value_t = 2026)]
         seed: u64,
+        /// Optional path to write structured JSON QKD simulation report
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
     /// Run Shor's coherent quantum period-finding and RSA semiprime factorization
     ShorFactor {
@@ -161,6 +165,21 @@ enum Commands {
         tamper: bool,
         #[arg(long, default_value_t = 2026)]
         seed: u64,
+        /// Output format: table, json, or csv
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional path to write JSON or CSV output
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Run Tomamichel-Scarani-Renner finite-key BB84 secret-key & E91 CHSH Bell margin audit
+    QkdFiniteKey {
+        /// Observed Quantum Bit Error Rate (0.0 .. 0.15)
+        #[arg(long, default_value_t = 0.03)]
+        qber: f64,
+        /// Composable secrecy parameter epsilon_sec (default 1e-10)
+        #[arg(long, default_value_t = 1e-10)]
+        eps_sec: f64,
         /// Output format: table, json, or csv
         #[arg(long, default_value = "table")]
         format: String,
@@ -250,6 +269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pulses,
                 eve,
                 seed,
+                json_out,
             } => match protocol.to_ascii_lowercase().as_str() {
                 "bb84" => {
                     let rep = simulate_bb84(pulses, eve, 0.01, seed);
@@ -266,6 +286,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "Amplified Key ({} bits, identical={}): {}",
                         rep.final_amplified_key_bits, rep.keys_identical, rep.alice_final_key_hex
                     );
+                    if let Some(out_path) = json_out {
+                        fs::write(&out_path, serde_json::to_string_pretty(&rep)?)?;
+                        println!("Wrote BB84 QKD JSON report to {}", out_path.display());
+                    }
                 }
                 "e91" => {
                     let rep = simulate_e91(pulses, eve, 0.99, seed);
@@ -277,6 +301,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         rep.bell_violated,
                         rep.sifted_qber * 100.0
                     );
+                    if let Some(out_path) = json_out {
+                        fs::write(&out_path, serde_json::to_string_pretty(&rep)?)?;
+                        println!("Wrote E91 QKD JSON report to {}", out_path.display());
+                    }
                 }
                 "b92" => {
                     let rep = simulate_b92(pulses, 45.0, eve, seed);
@@ -288,6 +316,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         rep.theoretical_conclusive_rate * 100.0,
                         rep.observed_qber * 100.0
                     );
+                    if let Some(out_path) = json_out {
+                        fs::write(&out_path, serde_json::to_string_pretty(&rep)?)?;
+                        println!("Wrote B92 QKD JSON report to {}", out_path.display());
+                    }
                 }
                 other => {
                     return Err(format!("Unknown protocol '{}': expected bb84, e91, or b92", other).into());
@@ -588,6 +620,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     fs::write(&path, &text)?;
                     println!(
                         "Wrote ML-DSA rejection-sampling scorecard ({format}) to {}",
+                        path.display()
+                    );
+                } else {
+                    println!("{text}");
+                }
+            }
+            Commands::QkdFiniteKey {
+                qber,
+                eps_sec,
+                format,
+                out,
+            } => {
+                let audit = run_finite_key_qkd_audit(qber, eps_sec);
+                let text = match format.to_ascii_lowercase().as_str() {
+                    "json" => audit.to_json_pretty()?,
+                    "csv" => audit.to_csv(),
+                    "table" => {
+                        let mut buf = format!(
+                            "=== Tomamichel-Scarani-Renner Finite-Key QKD Audit (QBER={:.2}%, eps_sec={:.1e}, f_EC={:.2}) ===\n\
+                             Ideal Shor-Preskill Rate: {:.4} | Realistic Asymptotic Rate: {:.4} | Min N_sift (>0 key): {:?}\n\
+                             {:>10} {:>8} {:>8} {:>9} {:>10} {:>8} {:>7} {:>7}\n",
+                            audit.qber * 100.0,
+                            audit.eps_sec,
+                            audit.ec_efficiency_f,
+                            audit.ideal_shor_preskill_rate,
+                            audit.realistic_asymptotic_rate,
+                            audit.min_sifted_block_for_positive_key,
+                            "N_sift",
+                            "Serf_mu",
+                            "Q_upper",
+                            "Key_Bits",
+                            "Fin_Rate",
+                            "Asymp%",
+                            "CHSH_S",
+                            "Bell_Z"
+                        );
+                        for r in &audit.rows {
+                            buf.push_str(&format!(
+                                "{:>10} {:>8.4} {:>8.4} {:>9} {:>10.5} {:>7.1}% {:>7.4} {:>7.1}\n",
+                                r.sifted_block_size,
+                                r.serfling_mu,
+                                r.phase_qber_upper,
+                                r.finite_secret_key_bits,
+                                r.finite_key_rate,
+                                r.asymptotic_rate_ratio * 100.0,
+                                r.e91_expected_chsh_s,
+                                r.e91_bell_z_score,
+                            ));
+                        }
+                        buf
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unsupported format '{other}'; expected table, json, or csv"
+                        )
+                        .into());
+                    }
+                };
+                if let Some(path) = out {
+                    fs::write(&path, &text)?;
+                    println!(
+                        "Wrote finite-key QKD audit ({format}) to {}",
                         path.display()
                     );
                 } else {
