@@ -440,3 +440,223 @@ pub fn run_grover_key_search(
         trajectory,
     }
 }
+
+/// Canonical cryptanalytic & quantum-chemistry fault-tolerant workloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FtWorkloadPreset {
+    Rsa2048Shor,
+    Ecc256Shor,
+    Aes128Grover,
+    FeMocoChemistry,
+}
+
+impl FtWorkloadPreset {
+    pub const ALL: [Self; 4] = [
+        Self::Rsa2048Shor,
+        Self::Ecc256Shor,
+        Self::Aes128Grover,
+        Self::FeMocoChemistry,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Rsa2048Shor => "rsa2048",
+            Self::Ecc256Shor => "ecc256",
+            Self::Aes128Grover => "aes128",
+            Self::FeMocoChemistry => "femoco",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rsa2048Shor => "RSA-2048 Shor (Gidney-Ekera)",
+            Self::Ecc256Shor => "ECC-256 Shor (Roetteler)",
+            Self::Aes128Grover => "AES-128 Grover (Depth-Limited)",
+            Self::FeMocoChemistry => "FeMoco QPE Chemistry",
+        }
+    }
+
+    pub fn from_arg(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rsa" | "rsa2048" | "rsa-2048" | "shor" => Some(Self::Rsa2048Shor),
+            "ecc" | "ecc256" | "ecc-256" => Some(Self::Ecc256Shor),
+            "aes" | "aes128" | "aes-128" | "grover" => Some(Self::Aes128Grover),
+            "femoco" | "chem" | "chemistry" => Some(Self::FeMocoChemistry),
+            _ => None,
+        }
+    }
+
+    /// Returns `(logical_qubits, t_gate_count, parallel_factories)`.
+    pub fn resource_profile(self) -> (u64, f64, u64) {
+        match self {
+            Self::Rsa2048Shor => (4_096, 2.7e9, 28),
+            Self::Ecc256Shor => (2_330, 1.26e11, 20),
+            Self::Aes128Grover => (2_953, 1.0e15, 64),
+            Self::FeMocoChemistry => (152, 1.0e10, 8),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FtResourceSweepRow {
+    pub workload_code: String,
+    pub workload_label: String,
+    pub logical_qubits: u64,
+    pub t_gate_count: f64,
+    pub physical_error_rate: f64,
+    pub surface_threshold: f64,
+    pub below_threshold: bool,
+    pub code_distance_d: u32,
+    pub phys_qubits_per_logical: u64,
+    pub logical_error_per_cycle: f64,
+    pub bk15_distillation_rounds: u32,
+    pub raw_t_states_per_distilled: u64,
+    pub distilled_t_error: f64,
+    pub data_physical_qubits: u64,
+    pub factory_physical_qubits: u64,
+    pub total_physical_qubits: u64,
+    pub est_runtime_hours: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FaultTolerantResourceAudit {
+    pub schema_version: String,
+    pub surface_threshold: f64,
+    pub target_logical_eps: f64,
+    pub code_cycle_us: f64,
+    pub rows: Vec<FtResourceSweepRow>,
+}
+
+impl FaultTolerantResourceAudit {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "workload_code,workload_label,logical_qubits,t_gate_count,physical_error_rate,below_threshold,code_distance_d,phys_per_logical,logical_err_per_cycle,bk15_rounds,raw_t_per_distilled,distilled_t_err,data_phys_qubits,factory_phys_qubits,total_phys_qubits,est_runtime_hours\n",
+        );
+        for r in &self.rows {
+            out.push_str(&format!(
+                "{},\"{}\",{},{:.3e},{:.5},{},{},{},{:.3e},{},{},{:.3e},{},{},{},{:.3}\n",
+                r.workload_code,
+                r.workload_label,
+                r.logical_qubits,
+                r.t_gate_count,
+                r.physical_error_rate,
+                r.below_threshold,
+                r.code_distance_d,
+                r.phys_qubits_per_logical,
+                r.logical_error_per_cycle,
+                r.bk15_distillation_rounds,
+                r.raw_t_states_per_distilled,
+                r.distilled_t_error,
+                r.data_physical_qubits,
+                r.factory_physical_qubits,
+                r.total_physical_qubits,
+                r.est_runtime_hours,
+            ));
+        }
+        out
+    }
+}
+
+/// Evaluates Rotated Surface Code (`2*d^2` physical qubits per logical qubit, Fowler et al. 2012
+/// `p_L = 0.1 * (p / p_th)^((d+1)/2)`) and Bravyi-Kitaev `15-to-1` Magic-State Distillation
+/// (`p_out = 35 * p_in^3`) resource budgets across canonical fault-tolerant workloads.
+pub fn run_ft_resource_audit(
+    workload_filter: Option<FtWorkloadPreset>,
+    target_logical_eps: f64,
+) -> FaultTolerantResourceAudit {
+    let eps = target_logical_eps.clamp(1e-6, 0.25);
+    let p_th = 0.01_f64;
+    let code_cycle_us = 1.0_f64;
+    let phys_rates = [1e-4_f64, 5e-4, 1e-3, 2e-3, 5e-3];
+
+    let workloads: Vec<FtWorkloadPreset> = match workload_filter {
+        Some(w) => vec![w],
+        None => FtWorkloadPreset::ALL.to_vec(),
+    };
+
+    let mut rows = Vec::with_capacity(workloads.len() * phys_rates.len());
+    for w in workloads {
+        let (n_log, n_t, n_factories) = w.resource_profile();
+        for &p in &phys_rates {
+            let below_threshold = p < p_th;
+            // Solve Bravyi-Kitaev 15-to-1 distillation cascade: p_{k} = 35 * p_{k-1}^3
+            let target_t_err = (eps * 0.5) / n_t.max(1.0);
+            let mut bk_rounds = 0u32;
+            let mut p_t = p;
+            while p_t > target_t_err && bk_rounds < 5 && p_t < 0.14 {
+                p_t = (35.0 * p_t.powi(3)).min(1.0);
+                bk_rounds += 1;
+            }
+            let raw_t_per_distilled = 15u64.saturating_pow(bk_rounds);
+
+            // Solve smallest odd rotated surface-code distance d >= 3 meeting memory error budget
+            let mut best_d = 3u32;
+            let mut best_p_l = 0.1 * (p / p_th).powi(2);
+            if below_threshold {
+                let mut d = 3u32;
+                while d <= 151 {
+                    let exp = ((d + 1) / 2) as i32;
+                    let p_l = 0.1 * (p / p_th).powi(exp);
+                    // Total cycles scales with d * (n_t / n_factories) * 10 reaction cycles per T-gate
+                    let cycles = (n_t / (n_factories.max(1) as f64)) * (d as f64) * 10.0;
+                    let mem_err = cycles * (n_log as f64) * p_l;
+                    best_d = d;
+                    best_p_l = p_l;
+                    if mem_err <= eps * 0.5 {
+                        break;
+                    }
+                    d += 2;
+                }
+            } else {
+                best_d = 0;
+                best_p_l = 1.0;
+            }
+
+            let phys_per_logical = 2u64 * (best_d as u64) * (best_d as u64);
+            // 1.5x routing overhead for lattice surgery ancilla corridors
+            let data_physical_qubits = ((n_log as f64) * (phys_per_logical as f64) * 1.5).round() as u64;
+            // Each 15-to-1 factory uses ~15 * bk_rounds logical patches at reduced inner distance (~0.6*d)
+            let d_fac = ((best_d as f64) * 0.65).round().max(3.0) as u64;
+            let factory_logical = 15u64.saturating_mul(bk_rounds.max(1) as u64);
+            let factory_physical_qubits = n_factories
+                .saturating_mul(factory_logical)
+                .saturating_mul(2 * d_fac * d_fac);
+            let total_physical_qubits = data_physical_qubits.saturating_add(factory_physical_qubits);
+
+            let total_cycles = (n_t / (n_factories.max(1) as f64)) * (best_d.max(1) as f64) * 10.0;
+            let est_runtime_hours = (total_cycles * code_cycle_us * 1e-6) / 3600.0;
+
+            rows.push(FtResourceSweepRow {
+                workload_code: w.code().to_string(),
+                workload_label: w.label().to_string(),
+                logical_qubits: n_log,
+                t_gate_count: n_t,
+                physical_error_rate: p,
+                surface_threshold: p_th,
+                below_threshold,
+                code_distance_d: best_d,
+                phys_qubits_per_logical: phys_per_logical,
+                logical_error_per_cycle: best_p_l,
+                bk15_distillation_rounds: bk_rounds,
+                raw_t_states_per_distilled: raw_t_per_distilled,
+                distilled_t_error: p_t,
+                data_physical_qubits,
+                factory_physical_qubits,
+                total_physical_qubits,
+                est_runtime_hours,
+            });
+        }
+    }
+
+    FaultTolerantResourceAudit {
+        schema_version: "1.0".to_string(),
+        surface_threshold: p_th,
+        target_logical_eps: eps,
+        code_cycle_us,
+        rows,
+    }
+}

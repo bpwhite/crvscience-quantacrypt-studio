@@ -15,7 +15,10 @@
 
 //! Native `eframe` / `egui` 23-module passive real-time stochastic observatory GUI (`v2.2.0`).
 
-use crate::cryptanalysis::{run_grover_key_search, SHOR_PRESET_SEMIPRIMES};
+use crate::cryptanalysis::{
+    run_ft_resource_audit, run_grover_key_search, FaultTolerantResourceAudit,
+    SHOR_PRESET_SEMIPRIMES,
+};
 use crate::curriculum::{CurriculumGroup, ModuleId};
 use crate::density::NoiseChannelKind;
 use crate::plotter::{
@@ -67,6 +70,9 @@ pub enum PaletteAction {
     RunQkdFiniteKeyAudit,
     ExportQkdFiniteKeyJson,
     ExportQkdFiniteKeyCsv,
+    RunFtResourceAudit,
+    ExportFtResourceJson,
+    ExportFtResourceCsv,
     OpenWorksetModal,
     QuickSaveF5,
     QuickLoadF9,
@@ -194,6 +200,24 @@ pub fn build_palette_entries() -> Vec<PaletteEntry> {
         PaletteAction::ExportQkdFiniteKeyCsv,
     );
     push(
+        "Fault-Tolerant",
+        "Run Fault-Tolerant Surface-Code & BK15 Magic-State Resource Audit".to_string(),
+        "Compute rotated surface-code distance d*, physical qubits & Bravyi-Kitaev 15-to-1 distillation budgets (RSA-2048/ECC-256/AES-128/FeMoco)".to_string(),
+        PaletteAction::RunFtResourceAudit,
+    );
+    push(
+        "Export",
+        "Export: Fault-Tolerant Resource & Magic-State Audit (.json)".to_string(),
+        "Write rotated surface-code & Bravyi-Kitaev 15-to-1 resource budget audit to JSON".to_string(),
+        PaletteAction::ExportFtResourceJson,
+    );
+    push(
+        "Export",
+        "Export: Fault-Tolerant Resource & Magic-State Audit (.csv)".to_string(),
+        "Write rotated surface-code & Bravyi-Kitaev 15-to-1 resource budget audit to CSV".to_string(),
+        PaletteAction::ExportFtResourceCsv,
+    );
+    push(
         "Export",
         "Worksets & Portable .qworkset.json Modal".to_string(),
         "Manage SQLite WAL slots and portable SHA-256 JSON worksets".to_string(),
@@ -285,6 +309,8 @@ pub struct QuantaCryptApp {
     pub last_ml_kem_scorecard: Option<MlKemParameterScorecard>,
     pub show_qkd_finite_key_modal: bool,
     pub last_qkd_finite_key_audit: Option<FiniteKeyQkdAudit>,
+    pub show_ft_resource_modal: bool,
+    pub last_ft_resource_audit: Option<FaultTolerantResourceAudit>,
     pub slot_name_input: String,
     pub json_path_input: String,
     pub slot_list_cache: Vec<WorksetSlotSummary>,
@@ -348,6 +374,8 @@ impl QuantaCryptApp {
             last_ml_kem_scorecard: None,
             show_qkd_finite_key_modal: false,
             last_qkd_finite_key_audit: None,
+            show_ft_resource_modal: false,
+            last_ft_resource_audit: None,
             slot_name_input: "session_alpha".to_string(),
             json_path_input: "session_alpha.qworkset.json".to_string(),
             slot_list_cache,
@@ -419,6 +447,60 @@ impl QuantaCryptApp {
         }
         self.last_qkd_finite_key_audit
             .get_or_insert_with(|| run_finite_key_qkd_audit(qber, 1e-10))
+    }
+
+    pub fn ensure_ft_resource_audit(&mut self) -> &FaultTolerantResourceAudit {
+        if self.last_ft_resource_audit.is_none() {
+            self.last_ft_resource_audit = Some(run_ft_resource_audit(None, 0.01));
+        }
+        self.last_ft_resource_audit
+            .get_or_insert_with(|| run_ft_resource_audit(None, 0.01))
+    }
+
+    fn export_ft_resource_dialog(&mut self, is_csv: bool) {
+        let audit = self.ensure_ft_resource_audit().clone();
+        let (default_name, filter_lbl, ext, payload_res) = if is_csv {
+            (
+                "quantacrypt_ft_resource_audit.csv",
+                "CSV Table",
+                "csv",
+                Ok(audit.to_csv()),
+            )
+        } else {
+            (
+                "quantacrypt_ft_resource_audit.json",
+                "JSON Audit",
+                "json",
+                audit
+                    .to_json_pretty()
+                    .map_err(|e| format!("JSON serialize error: {e}")),
+            )
+        };
+        let payload = match payload_res {
+            Ok(txt) => txt,
+            Err(e) => {
+                self.status_banner = e;
+                return;
+            }
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(filter_lbl, &[ext])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            match std::fs::write(&path, payload) {
+                Ok(()) => {
+                    self.status_banner = format!(
+                        "Exported Fault-Tolerant Resource audit ({}) to {}",
+                        ext.to_ascii_uppercase(),
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    self.status_banner = format!("Fault-Tolerant Resource export error: {e}");
+                }
+            }
+        }
     }
 
     fn export_qkd_finite_key_dialog(&mut self, is_csv: bool) {
@@ -691,6 +773,18 @@ impl QuantaCryptApp {
             }
             PaletteAction::ExportQkdFiniteKeyJson => self.export_qkd_finite_key_dialog(false),
             PaletteAction::ExportQkdFiniteKeyCsv => self.export_qkd_finite_key_dialog(true),
+            PaletteAction::RunFtResourceAudit => {
+                let audit = run_ft_resource_audit(None, 0.01);
+                self.status_banner = format!(
+                    "Fault-Tolerant Surface-Code & BK15 Audit computed ({} workload/rate rows, p_th={:.2}).",
+                    audit.rows.len(),
+                    audit.surface_threshold
+                );
+                self.last_ft_resource_audit = Some(audit);
+                self.show_ft_resource_modal = true;
+            }
+            PaletteAction::ExportFtResourceJson => self.export_ft_resource_dialog(false),
+            PaletteAction::ExportFtResourceCsv => self.export_ft_resource_dialog(true),
             PaletteAction::OpenWorksetModal => {
                 self.refresh_slot_list();
                 self.show_workset_modal = true;
@@ -2612,6 +2706,79 @@ impl QuantaCryptApp {
                 self.export_qkd_finite_key_dialog(is_csv);
             }
         }
+
+        if self.show_ft_resource_modal {
+            let mut open = self.show_ft_resource_modal;
+            let mut rerun_req = false;
+            let mut export_req: Option<bool> = None;
+            let audit_opt = self.last_ft_resource_audit.clone();
+            egui::Window::new("Fault-Tolerant Surface-Code & Bravyi-Kitaev 15-to-1 Resource Audit")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(760.0)
+                .show(ctx, |ui| {
+                    if let Some(audit) = &audit_opt {
+                        ui.label(format!(
+                            "Surface Code Threshold p_th = {:.2} | Target Logical eps = {:.3} | Cycle = {:.1} us",
+                            audit.surface_threshold, audit.target_logical_eps, audit.code_cycle_us
+                        ));
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                            egui::Grid::new("ft_resource_audit_grid")
+                                .striped(true)
+                                .min_col_width(64.0)
+                                .show(ui, |ui| {
+                                    ui.strong("Workload");
+                                    ui.strong("p_phys");
+                                    ui.strong("d*");
+                                    ui.strong("2*d^2");
+                                    ui.strong("BK15");
+                                    ui.strong("RawT/T");
+                                    ui.strong("Total Phys Q");
+                                    ui.strong("Est Hours");
+                                    ui.end_row();
+                                    for r in &audit.rows {
+                                        ui.label(&r.workload_code);
+                                        ui.monospace(format!("{:.4}", r.physical_error_rate));
+                                        ui.monospace(format!("{}", r.code_distance_d));
+                                        ui.monospace(format!("{}", r.phys_qubits_per_logical));
+                                        ui.monospace(format!("{}", r.bk15_distillation_rounds));
+                                        ui.monospace(format!("{}", r.raw_t_states_per_distilled));
+                                        ui.monospace(format!("{}", r.total_physical_qubits));
+                                        ui.monospace(format!("{:.2}", r.est_runtime_hours));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    } else {
+                        ui.label("Click Recompute to run the fault-tolerant resource budget audit.");
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Recompute").clicked() {
+                            rerun_req = true;
+                        }
+                        if ui.button("Export JSON").clicked() {
+                            export_req = Some(false);
+                        }
+                        if ui.button("Export CSV").clicked() {
+                            export_req = Some(true);
+                        }
+                        if ui.button("Close (Esc)").clicked() {
+                            self.show_ft_resource_modal = false;
+                        }
+                    });
+                });
+            if !open {
+                self.show_ft_resource_modal = false;
+            }
+            if rerun_req {
+                self.execute_palette_action(PaletteAction::RunFtResourceAudit);
+            }
+            if let Some(is_csv) = export_req {
+                self.export_ft_resource_dialog(is_csv);
+            }
+        }
     }
 
     pub fn ui_step(&mut self, ctx: &egui::Context) {
@@ -2643,6 +2810,8 @@ impl QuantaCryptApp {
         if esc_pressed {
             if self.cmd_palette_open {
                 self.cmd_palette_open = false;
+            } else if self.show_ft_resource_modal {
+                self.show_ft_resource_modal = false;
             } else if self.show_qkd_finite_key_modal {
                 self.show_qkd_finite_key_modal = false;
             } else if self.show_ml_kem_modal {

@@ -18,7 +18,9 @@
 
 use clap::{Parser, Subcommand};
 use eframe::egui;
-use quantacrypt_studio::cryptanalysis::{run_grover_key_search, run_shor_cryptanalysis};
+use quantacrypt_studio::cryptanalysis::{
+    run_ft_resource_audit, run_grover_key_search, run_shor_cryptanalysis, FtWorkloadPreset,
+};
 use quantacrypt_studio::curriculum::ModuleId;
 use quantacrypt_studio::gui::{render_headless_screenshot, QuantaCryptApp};
 use quantacrypt_studio::icon::app_icon_data;
@@ -180,6 +182,21 @@ enum Commands {
         /// Composable secrecy parameter epsilon_sec (default 1e-10)
         #[arg(long, default_value_t = 1e-10)]
         eps_sec: f64,
+        /// Output format: table, json, or csv
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional path to write JSON or CSV output
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Run Rotated Surface Code & Bravyi-Kitaev 15-to-1 Magic-State Distillation resource budget audit
+    FtResourceAudit {
+        /// Workload preset: all, rsa2048, ecc256, aes128, or femoco
+        #[arg(long, default_value = "all")]
+        workload: String,
+        /// Target total logical failure probability epsilon (default 0.01)
+        #[arg(long, default_value_t = 0.01)]
+        eps: f64,
         /// Output format: table, json, or csv
         #[arg(long, default_value = "table")]
         format: String,
@@ -682,6 +699,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     fs::write(&path, &text)?;
                     println!(
                         "Wrote finite-key QKD audit ({format}) to {}",
+                        path.display()
+                    );
+                } else {
+                    println!("{text}");
+                }
+            }
+            Commands::FtResourceAudit {
+                workload,
+                eps,
+                format,
+                out,
+            } => {
+                let filter = if workload.eq_ignore_ascii_case("all") {
+                    None
+                } else {
+                    FtWorkloadPreset::from_arg(&workload)
+                };
+                let audit = run_ft_resource_audit(filter, eps);
+                let text = match format.to_ascii_lowercase().as_str() {
+                    "json" => audit.to_json_pretty()?,
+                    "csv" => audit.to_csv(),
+                    "table" => {
+                        let mut buf = format!(
+                            "=== Fault-Tolerant Surface-Code & Bravyi-Kitaev 15-to-1 Resource Audit (p_th={:.2}, eps={:.3}) ===\n\
+                             {:>8} {:>8} {:>4} {:>7} {:>5} {:>8} {:>12} {:>10}\n",
+                            audit.surface_threshold,
+                            audit.target_logical_eps,
+                            "Workload",
+                            "p_phys",
+                            "d*",
+                            "2*d^2",
+                            "BK15",
+                            "RawT/T",
+                            "TotalPhysQ",
+                            "Hours"
+                        );
+                        for r in &audit.rows {
+                            buf.push_str(&format!(
+                                "{:>8} {:>8.4} {:>4} {:>7} {:>5} {:>8} {:>12} {:>10.2}\n",
+                                r.workload_code,
+                                r.physical_error_rate,
+                                r.code_distance_d,
+                                r.phys_qubits_per_logical,
+                                r.bk15_distillation_rounds,
+                                r.raw_t_states_per_distilled,
+                                r.total_physical_qubits,
+                                r.est_runtime_hours,
+                            ));
+                        }
+                        buf
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unsupported format '{other}'; expected table, json, or csv"
+                        )
+                        .into());
+                    }
+                };
+                if let Some(path) = out {
+                    fs::write(&path, &text)?;
+                    println!(
+                        "Wrote fault-tolerant resource audit ({format}) to {}",
                         path.display()
                     );
                 } else {

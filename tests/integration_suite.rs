@@ -811,3 +811,33 @@ fn finite_key_qkd_audit_converges_monotonically_and_rejects_above_shor_preskill_
     assert_eq!(csv.lines().count(), 8);
     assert!(csv.contains("sifted_block_size,pe_sample_bits"));
 }
+
+#[test]
+fn fault_tolerant_resource_audit_verifies_surface_code_scaling_and_bk15_distillation() {
+    use quantacrypt_studio::cryptanalysis::{
+        run_ft_resource_audit, FaultTolerantResourceAudit, FtWorkloadPreset,
+    };
+
+    let audit = run_ft_resource_audit(None, 0.01);
+    assert_eq!(audit.rows.len(), 20); // 4 workloads x 5 physical error rates
+
+    let rsa = run_ft_resource_audit(Some(FtWorkloadPreset::Rsa2048Shor), 0.01);
+    assert_eq!(rsa.rows.len(), 5);
+    // Higher physical error rate requires non-decreasing code distance and total physical qubits
+    for pair in rsa.rows.windows(2) {
+        assert!(pair[0].below_threshold && pair[1].below_threshold);
+        assert!(pair[1].code_distance_d >= pair[0].code_distance_d);
+        assert!(pair[1].total_physical_qubits >= pair[0].total_physical_qubits);
+        assert_eq!(pair[0].phys_qubits_per_logical, 2 * (pair[0].code_distance_d as u64).pow(2));
+        assert!(pair[0].bk15_distillation_rounds >= 1);
+    }
+
+    let json = audit.to_json_pretty().expect("serialize ft audit json");
+    let parsed: FaultTolerantResourceAudit =
+        serde_json::from_str(&json).expect("roundtrip ft audit json");
+    assert_eq!(parsed.rows.len(), 20);
+    let csv = audit.to_csv();
+    assert_eq!(csv.lines().count(), 21);
+    assert!(csv.contains("rsa2048"));
+    assert!(csv.contains("femoco"));
+}
