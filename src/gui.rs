@@ -20,7 +20,9 @@ use crate::cryptanalysis::{
     SHOR_PRESET_SEMIPRIMES,
 };
 use crate::curriculum::{CurriculumGroup, ModuleId};
-use crate::density::NoiseChannelKind;
+use crate::density::{
+    run_open_system_channel_audit, NoiseChannelKind, OpenSystemChannelAudit,
+};
 use crate::plotter::{
     draw_amplitude_phase_bars, draw_amplitude_phase_bars_with_overlay, draw_bb84_bit_tape,
     draw_bloch_sphere_cloud, draw_circuit_diagram, draw_density_heatmap, draw_lattice_2d_cloud,
@@ -73,6 +75,9 @@ pub enum PaletteAction {
     RunFtResourceAudit,
     ExportFtResourceJson,
     ExportFtResourceCsv,
+    RunChannelAudit,
+    ExportChannelAuditJson,
+    ExportChannelAuditCsv,
     OpenWorksetModal,
     QuickSaveF5,
     QuickLoadF9,
@@ -218,6 +223,24 @@ pub fn build_palette_entries() -> Vec<PaletteEntry> {
         PaletteAction::ExportFtResourceCsv,
     );
     push(
+        "Open Systems",
+        "Run Open-System Channel Capacity, Choi Fidelity & ESD Audit".to_string(),
+        "Evaluate Choi F_e, Horodecki F_avg, Coherent Info I_c & Wootters Concurrence / ESD across all 5 Kraus channels".to_string(),
+        PaletteAction::RunChannelAudit,
+    );
+    push(
+        "Export",
+        "Export: Open-System Channel Capacity & ESD Audit (.json)".to_string(),
+        "Write Choi fidelity, coherent information & Wootters concurrence audit to JSON".to_string(),
+        PaletteAction::ExportChannelAuditJson,
+    );
+    push(
+        "Export",
+        "Export: Open-System Channel Capacity & ESD Audit (.csv)".to_string(),
+        "Write Choi fidelity, coherent information & Wootters concurrence audit to CSV".to_string(),
+        PaletteAction::ExportChannelAuditCsv,
+    );
+    push(
         "Export",
         "Worksets & Portable .qworkset.json Modal".to_string(),
         "Manage SQLite WAL slots and portable SHA-256 JSON worksets".to_string(),
@@ -311,6 +334,9 @@ pub struct QuantaCryptApp {
     pub last_qkd_finite_key_audit: Option<FiniteKeyQkdAudit>,
     pub show_ft_resource_modal: bool,
     pub last_ft_resource_audit: Option<FaultTolerantResourceAudit>,
+    pub show_channel_audit_modal: bool,
+    pub channel_audit_two_sided: bool,
+    pub last_channel_audit: Option<OpenSystemChannelAudit>,
     pub slot_name_input: String,
     pub json_path_input: String,
     pub slot_list_cache: Vec<WorksetSlotSummary>,
@@ -376,6 +402,9 @@ impl QuantaCryptApp {
             last_qkd_finite_key_audit: None,
             show_ft_resource_modal: false,
             last_ft_resource_audit: None,
+            show_channel_audit_modal: false,
+            channel_audit_two_sided: false,
+            last_channel_audit: None,
             slot_name_input: "session_alpha".to_string(),
             json_path_input: "session_alpha.qworkset.json".to_string(),
             slot_list_cache,
@@ -455,6 +484,66 @@ impl QuantaCryptApp {
         }
         self.last_ft_resource_audit
             .get_or_insert_with(|| run_ft_resource_audit(None, 0.01))
+    }
+
+    pub fn ensure_channel_audit(&mut self) -> &OpenSystemChannelAudit {
+        let two_sided = self.channel_audit_two_sided;
+        let stale = self
+            .last_channel_audit
+            .as_ref()
+            .map(|a| a.two_sided_noise != two_sided)
+            .unwrap_or(true);
+        if stale {
+            self.last_channel_audit = Some(run_open_system_channel_audit(None, two_sided));
+        }
+        self.last_channel_audit
+            .get_or_insert_with(|| run_open_system_channel_audit(None, two_sided))
+    }
+
+    fn export_channel_audit_dialog(&mut self, is_csv: bool) {
+        let audit = self.ensure_channel_audit().clone();
+        let (default_name, filter_lbl, ext, payload_res) = if is_csv {
+            (
+                "quantacrypt_channel_esd_audit.csv",
+                "CSV Table",
+                "csv",
+                Ok(audit.to_csv()),
+            )
+        } else {
+            (
+                "quantacrypt_channel_esd_audit.json",
+                "JSON Audit",
+                "json",
+                audit
+                    .to_json_pretty()
+                    .map_err(|e| format!("JSON serialize error: {e}")),
+            )
+        };
+        let payload = match payload_res {
+            Ok(txt) => txt,
+            Err(e) => {
+                self.status_banner = e;
+                return;
+            }
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(filter_lbl, &[ext])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            match std::fs::write(&path, payload) {
+                Ok(()) => {
+                    self.status_banner = format!(
+                        "Exported Open-System Channel & ESD audit ({}) to {}",
+                        ext.to_ascii_uppercase(),
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    self.status_banner = format!("Channel audit export failed: {e}");
+                }
+            }
+        }
     }
 
     fn export_ft_resource_dialog(&mut self, is_csv: bool) {
@@ -785,6 +874,18 @@ impl QuantaCryptApp {
             }
             PaletteAction::ExportFtResourceJson => self.export_ft_resource_dialog(false),
             PaletteAction::ExportFtResourceCsv => self.export_ft_resource_dialog(true),
+            PaletteAction::RunChannelAudit => {
+                let audit = run_open_system_channel_audit(None, self.channel_audit_two_sided);
+                self.status_banner = format!(
+                    "Open-System Channel & Wootters Concurrence Audit computed ({} rows, two_sided={}).",
+                    audit.rows.len(),
+                    audit.two_sided_noise
+                );
+                self.last_channel_audit = Some(audit);
+                self.show_channel_audit_modal = true;
+            }
+            PaletteAction::ExportChannelAuditJson => self.export_channel_audit_dialog(false),
+            PaletteAction::ExportChannelAuditCsv => self.export_channel_audit_dialog(true),
             PaletteAction::OpenWorksetModal => {
                 self.refresh_slot_list();
                 self.show_workset_modal = true;
@@ -2779,6 +2880,104 @@ impl QuantaCryptApp {
                 self.export_ft_resource_dialog(is_csv);
             }
         }
+
+        if self.show_channel_audit_modal {
+            let mut open = self.show_channel_audit_modal;
+            let mut rerun_req = false;
+            let mut export_req: Option<bool> = None;
+            let mut two_sided_local = self.channel_audit_two_sided;
+            let audit_opt = self.last_channel_audit.clone();
+            egui::Window::new("Open-System Quantum Channel Capacity, Choi Fidelity & ESD Audit")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(780.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut two_sided_local,
+                                "Symmetric Two-Sided Noise (E x E) on Bell Pair",
+                            )
+                            .changed()
+                        {
+                            rerun_req = true;
+                        }
+                    });
+                    if let Some(audit) = &audit_opt {
+                        ui.separator();
+                        egui::Grid::new("channel_esd_summary_grid")
+                            .striped(true)
+                            .min_col_width(80.0)
+                            .show(ui, |ui| {
+                                ui.strong("Channel");
+                                ui.strong("ESD Regime");
+                                ui.strong("Max p (I_c > 0)");
+                                ui.end_row();
+                                for s in &audit.summaries {
+                                    ui.label(&s.channel_label);
+                                    ui.monospace(&s.regime);
+                                    ui.monospace(format!("{:.2}", s.max_positive_coherent_info_p));
+                                    ui.end_row();
+                                }
+                            });
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                            egui::Grid::new("channel_audit_rows_grid")
+                                .striped(true)
+                                .min_col_width(60.0)
+                                .show(ui, |ui| {
+                                    ui.strong("Channel");
+                                    ui.strong("p");
+                                    ui.strong("Choi F_e");
+                                    ui.strong("F_avg");
+                                    ui.strong("S(J)");
+                                    ui.strong("I_c (q)");
+                                    ui.strong("Conc C");
+                                    ui.strong("E_f");
+                                    ui.end_row();
+                                    for r in &audit.rows {
+                                        ui.label(&r.channel_code);
+                                        ui.monospace(format!("{:.2}", r.noise_param_p));
+                                        ui.monospace(format!("{:.4}", r.choi_entanglement_fidelity));
+                                        ui.monospace(format!("{:.4}", r.average_gate_fidelity));
+                                        ui.monospace(format!("{:.4}", r.choi_entropy_bits));
+                                        ui.monospace(format!("{:.4}", r.coherent_info_qubits));
+                                        ui.monospace(format!("{:.4}", r.wootters_concurrence));
+                                        ui.monospace(format!("{:.4}", r.entanglement_of_formation_ebits));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    } else {
+                        ui.label("Click Recompute to run the Choi fidelity & Wootters ESD audit.");
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Recompute").clicked() {
+                            rerun_req = true;
+                        }
+                        if ui.button("Export JSON").clicked() {
+                            export_req = Some(false);
+                        }
+                        if ui.button("Export CSV").clicked() {
+                            export_req = Some(true);
+                        }
+                        if ui.button("Close (Esc)").clicked() {
+                            self.show_channel_audit_modal = false;
+                        }
+                    });
+                });
+            self.channel_audit_two_sided = two_sided_local;
+            if !open {
+                self.show_channel_audit_modal = false;
+            }
+            if rerun_req {
+                self.execute_palette_action(PaletteAction::RunChannelAudit);
+            }
+            if let Some(is_csv) = export_req {
+                self.export_channel_audit_dialog(is_csv);
+            }
+        }
     }
 
     pub fn ui_step(&mut self, ctx: &egui::Context) {
@@ -2810,6 +3009,8 @@ impl QuantaCryptApp {
         if esc_pressed {
             if self.cmd_palette_open {
                 self.cmd_palette_open = false;
+            } else if self.show_channel_audit_modal {
+                self.show_channel_audit_modal = false;
             } else if self.show_ft_resource_modal {
                 self.show_ft_resource_modal = false;
             } else if self.show_qkd_finite_key_modal {

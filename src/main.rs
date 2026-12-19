@@ -22,6 +22,7 @@ use quantacrypt_studio::cryptanalysis::{
     run_ft_resource_audit, run_grover_key_search, run_shor_cryptanalysis, FtWorkloadPreset,
 };
 use quantacrypt_studio::curriculum::ModuleId;
+use quantacrypt_studio::density::{run_open_system_channel_audit, NoiseChannelKind};
 use quantacrypt_studio::gui::{render_headless_screenshot, QuantaCryptApp};
 use quantacrypt_studio::icon::app_icon_data;
 use quantacrypt_studio::pqc_lattice::{
@@ -197,6 +198,21 @@ enum Commands {
         /// Target total logical failure probability epsilon (default 0.01)
         #[arg(long, default_value_t = 0.01)]
         eps: f64,
+        /// Output format: table, json, or csv
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional path to write JSON or CSV output
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Run Choi-Jamiołkowski channel fidelity, coherent information & Wootters concurrence / ESD audit
+    ChannelAudit {
+        /// Channel filter: all, t1, t2, depol, bitflip, or phaseflip
+        #[arg(long, default_value = "all")]
+        channel: String,
+        /// Apply symmetric two-sided noise (E x E) to both qubits of the Bell pair
+        #[arg(long)]
+        two_sided: bool,
         /// Output format: table, json, or csv
         #[arg(long, default_value = "table")]
         format: String,
@@ -761,6 +777,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     fs::write(&path, &text)?;
                     println!(
                         "Wrote fault-tolerant resource audit ({format}) to {}",
+                        path.display()
+                    );
+                } else {
+                    println!("{text}");
+                }
+            }
+            Commands::ChannelAudit {
+                channel,
+                two_sided,
+                format,
+                out,
+            } => {
+                let filter = if channel.eq_ignore_ascii_case("all") {
+                    None
+                } else {
+                    NoiseChannelKind::from_arg(&channel)
+                };
+                let audit = run_open_system_channel_audit(filter, two_sided);
+                let text = match format.to_ascii_lowercase().as_str() {
+                    "json" => audit.to_json_pretty()?,
+                    "csv" => audit.to_csv(),
+                    "table" => {
+                        let mut buf = format!(
+                            "=== Open-System Channel Capacity, Choi Fidelity & Wootters Concurrence Audit (two_sided={}) ===\n",
+                            audit.two_sided_noise
+                        );
+                        for s in &audit.summaries {
+                            buf.push_str(&format!(
+                                "  [{:<9}] {:<38} | {}\n",
+                                s.channel_code, s.channel_label, s.regime
+                            ));
+                        }
+                        buf.push_str(&format!(
+                            "{:>9} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}\n",
+                            "Channel", "p", "Choi_Fe", "F_avg", "S(J)", "I_c(q)", "Conc", "EoF"
+                        ));
+                        for r in &audit.rows {
+                            buf.push_str(&format!(
+                                "{:>9} {:>6.2} {:>8.4} {:>8.4} {:>8.4} {:>8.4} {:>8.4} {:>8.4}\n",
+                                r.channel_code,
+                                r.noise_param_p,
+                                r.choi_entanglement_fidelity,
+                                r.average_gate_fidelity,
+                                r.choi_entropy_bits,
+                                r.coherent_info_qubits,
+                                r.wootters_concurrence,
+                                r.entanglement_of_formation_ebits,
+                            ));
+                        }
+                        buf
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unsupported format '{other}'; expected table, json, or csv"
+                        )
+                        .into());
+                    }
+                };
+                if let Some(path) = out {
+                    fs::write(&path, &text)?;
+                    println!(
+                        "Wrote open-system channel audit ({format}) to {}",
                         path.display()
                     );
                 } else {

@@ -841,3 +841,89 @@ fn fault_tolerant_resource_audit_verifies_surface_code_scaling_and_bk15_distilla
     assert!(csv.contains("rsa2048"));
     assert!(csv.contains("femoco"));
 }
+
+#[test]
+fn open_system_channel_audit_verifies_choi_fidelity_concurrence_and_esd_thresholds() {
+    use quantacrypt_studio::density::{
+        entanglement_of_formation, run_open_system_channel_audit, NoiseChannelKind,
+        OpenSystemChannelAudit,
+    };
+
+    // 1-sided audit across all 5 Kraus channels (5 x 8 = 40 rows)
+    let audit = run_open_system_channel_audit(None, false);
+    assert_eq!(audit.summaries.len(), 5);
+    assert_eq!(audit.rows.len(), 40);
+
+    for r in &audit.rows {
+        let expected_f_avg = (2.0 * r.choi_entanglement_fidelity + 1.0) / 3.0;
+        assert!(
+            (r.average_gate_fidelity - expected_f_avg).abs() < 1e-12,
+            "Horodecki identity violated for {}: got {}, expected {}",
+            r.channel_code,
+            r.average_gate_fidelity,
+            expected_f_avg
+        );
+        assert!((0.0..=1.0).contains(&r.wootters_concurrence));
+        assert!((r.entanglement_of_formation_ebits - entanglement_of_formation(r.wootters_concurrence)).abs() < 1e-12);
+    }
+
+    // 1-sided Depolarizing: F_e(p) = 1 - 3p/4, C(p) = max(0, 1 - 3p/2) -> ESD at p = 2/3
+    let depol_1 = run_open_system_channel_audit(Some(NoiseChannelKind::Depolarizing), false);
+    let esd_1 = depol_1.summaries[0]
+        .esd_threshold_p
+        .expect("1-sided depolarizing must exhibit ESD");
+    assert!(
+        (esd_1 - (2.0 / 3.0)).abs() < 1e-3,
+        "Expected 1-sided depolarizing ESD at 2/3, got {esd_1}"
+    );
+    let row_p20 = depol_1
+        .rows
+        .iter()
+        .find(|r| (r.noise_param_p - 0.20).abs() < 1e-9)
+        .expect("p=0.20 row");
+    assert!((row_p20.choi_entanglement_fidelity - 0.85).abs() < 1e-6);
+    assert!((row_p20.wootters_concurrence - 0.70).abs() < 1e-6);
+
+    // 2-sided Depolarizing: ESD at p = 1 - 1/sqrt(3) ~= 0.42265
+    let depol_2 = run_open_system_channel_audit(Some(NoiseChannelKind::Depolarizing), true);
+    let esd_2 = depol_2.summaries[0]
+        .esd_threshold_p
+        .expect("2-sided depolarizing must exhibit ESD");
+    let expected_esd_2 = 1.0 - (1.0 / 3.0_f64).sqrt();
+    assert!(
+        (esd_2 - expected_esd_2).abs() < 1e-3,
+        "Expected 2-sided depolarizing ESD at {expected_esd_2:.5}, got {esd_2:.5}"
+    );
+
+    // Phase damping on |Phi+> decays asymptotically: C(p) = sqrt(1 - p) (1-sided), no ESD < 1
+    let t2_1 = run_open_system_channel_audit(Some(NoiseChannelKind::PhaseDampingT2), false);
+    assert!(t2_1.summaries[0].esd_threshold_p.is_none());
+    let t2_p35 = t2_1
+        .rows
+        .iter()
+        .find(|r| (r.noise_param_p - 0.35).abs() < 1e-9)
+        .expect("p=0.35 row");
+    assert!((t2_p35.wootters_concurrence - (0.65_f64).sqrt()).abs() < 1e-6);
+
+    // Amplitude damping anti-degradability threshold: I_c(p=0.50) == 0.0, I_c(p=0.10) > 0.0
+    let t1_1 = run_open_system_channel_audit(Some(NoiseChannelKind::AmplitudeDampingT1), false);
+    let t1_p10 = t1_1.rows.iter().find(|r| (r.noise_param_p - 0.10).abs() < 1e-9).expect("p=0.10");
+    let t1_p50 = t1_1.rows.iter().find(|r| (r.noise_param_p - 0.50).abs() < 1e-9).expect("p=0.50");
+    assert!(t1_p10.coherent_info_qubits > 0.4);
+    assert!(t1_p50.coherent_info_qubits < 1e-9);
+
+    // JSON & CSV roundtrips
+    let json = audit.to_json_pretty().expect("serialize channel audit json");
+    let parsed: OpenSystemChannelAudit =
+        serde_json::from_str(&json).expect("roundtrip channel audit json");
+    assert_eq!(parsed.rows.len(), 40);
+    let csv = audit.to_csv();
+    assert_eq!(csv.lines().count(), 41);
+    assert!(csv.contains("choi_fe,avg_gate_fid"));
+
+    // Palette integration check
+    let entries = build_palette_entries();
+    assert!(search_palette_entries(&entries, "channel esd", 5)
+        .iter()
+        .any(|e| matches!(e.action, PaletteAction::RunChannelAudit)));
+}

@@ -16,7 +16,7 @@
 //! Open quantum systems, Kraus operator channels (T1 amplitude damping, T2 phase damping,
 //! depolarizing, bit-flip, phase-flip), Ramsey decoherence curves, and 3-qubit Quantum Error Correction.
 
-use crate::complex::{rho_to_bloch, CMatrix, Complex64};
+use crate::complex::{binary_entropy, rho_to_bloch, CMatrix, Complex64};
 use crate::statevector::{GateOp, Statevector};
 use crate::rng_sha256::DeterministicRng;
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,27 @@ impl NoiseChannelKind {
             Self::Depolarizing => "Symmetric Depolarizing Channel",
             Self::BitFlip => "Stochastic Bit-Flip (Pauli X)",
             Self::PhaseFlip => "Stochastic Phase-Flip (Pauli Z)",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::AmplitudeDampingT1 => "t1",
+            Self::PhaseDampingT2 => "t2",
+            Self::Depolarizing => "depol",
+            Self::BitFlip => "bitflip",
+            Self::PhaseFlip => "phaseflip",
+        }
+    }
+
+    pub fn from_arg(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "t1" | "amp" | "amplitude" | "amplitude-damping" => Some(Self::AmplitudeDampingT1),
+            "t2" | "phase" | "dephasing" | "phase-damping" => Some(Self::PhaseDampingT2),
+            "depol" | "depolarizing" => Some(Self::Depolarizing),
+            "bitflip" | "bit-flip" | "x" => Some(Self::BitFlip),
+            "phaseflip" | "phase-flip" | "z" => Some(Self::PhaseFlip),
+            _ => None,
         }
     }
 }
@@ -425,5 +446,350 @@ pub fn simulate_three_qubit_qec(
         recovery_action,
         single_fault_recovered_exact: single_fault_fid > 0.999_999,
         threshold_curve,
+    }
+}
+
+/// Computes the exact Hermitian principal square root `sqrt(H)` of a positive semi-definite
+/// complex Hermitian matrix `H` via Jacobi eigendecomposition of its `2n x 2n` real block embedding.
+fn hermitian_psd_sqrt(h: &CMatrix) -> CMatrix {
+    let n = h.dim;
+    if n == 0 {
+        return CMatrix::zeros(0);
+    }
+    let m = 2 * n;
+    let mut a = vec![0.0_f64; m * m];
+    for r in 0..n {
+        for c in 0..n {
+            let z = h.get(r, c);
+            a[r * m + c] = z.re;
+            a[r * m + (c + n)] = -z.im;
+            a[(r + n) * m + c] = z.im;
+            a[(r + n) * m + (c + n)] = z.re;
+        }
+    }
+    for r in 0..m {
+        for c in (r + 1)..m {
+            let avg = 0.5 * (a[r * m + c] + a[c * m + r]);
+            a[r * m + c] = avg;
+            a[c * m + r] = avg;
+        }
+    }
+    // Accumulate eigenvectors in columns of V (initialized to identity)
+    let mut v = vec![0.0_f64; m * m];
+    for i in 0..m {
+        v[i * m + i] = 1.0;
+    }
+
+    for _sweep in 0..80 {
+        let mut max_off = 0.0_f64;
+        for p in 0..m {
+            for q in (p + 1)..m {
+                max_off = max_off.max(a[p * m + q].abs());
+            }
+        }
+        if max_off < 1e-13 {
+            break;
+        }
+        for p in 0..m {
+            for q in (p + 1)..m {
+                let apq = a[p * m + q];
+                if apq.abs() < 1e-15 {
+                    continue;
+                }
+                let app = a[p * m + p];
+                let aqq = a[q * m + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let cos_t = 1.0 / (1.0 + t * t).sqrt();
+                let sin_t = t * cos_t;
+
+                a[p * m + p] = app - t * apq;
+                a[q * m + q] = aqq + t * apq;
+                a[p * m + q] = 0.0;
+                a[q * m + p] = 0.0;
+
+                for k in 0..m {
+                    if k != p && k != q {
+                        let akp = a[k * m + p];
+                        let akq = a[k * m + q];
+                        let nkp = cos_t * akp - sin_t * akq;
+                        let nkq = sin_t * akp + cos_t * akq;
+                        a[k * m + p] = nkp;
+                        a[p * m + k] = nkp;
+                        a[k * m + q] = nkq;
+                        a[q * m + k] = nkq;
+                    }
+                }
+                for k in 0..m {
+                    let vkp = v[k * m + p];
+                    let vkq = v[k * m + q];
+                    v[k * m + p] = cos_t * vkp - sin_t * vkq;
+                    v[k * m + q] = sin_t * vkp + cos_t * vkq;
+                }
+            }
+        }
+    }
+
+    // Reconstruct sqrt(H) = 0.5 * sum_{k=0..2n} sqrt(max(lam_k, 0)) * z_k z_k^dagger
+    // (each complex eigenspace appears twice in the real block embedding, so the 0.5 factor is exact).
+    let mut out = CMatrix::zeros(n);
+    for col in 0..m {
+        let lam = a[col * m + col];
+        if lam <= 1e-15 {
+            continue;
+        }
+        let w = 0.5 * lam.sqrt();
+        for r in 0..n {
+            let zr = Complex64::new(v[r * m + col], v[(r + n) * m + col]);
+            for c in 0..n {
+                let zc = Complex64::new(v[c * m + col], v[(c + n) * m + col]);
+                out.add_at(r, c, (zr * zc.conj()).scale(w));
+            }
+        }
+    }
+    out
+}
+
+/// Computes Wootters' (1998) exact two-qubit concurrence `C(rho)` in `[0, 1]` for any `4x4` density matrix.
+pub fn wootters_concurrence(rho: &CMatrix) -> f64 {
+    if rho.dim != 4 {
+        return 0.0;
+    }
+    // Spin-flip operator sigma_y (x) sigma_y
+    let sy = CMatrix::from_rows(
+        2,
+        vec![
+            Complex64::ZERO,
+            Complex64::new(0.0, -1.0),
+            Complex64::new(0.0, 1.0),
+            Complex64::ZERO,
+        ],
+    );
+    let sy_sy = sy.kron(&sy);
+    let rho_conj = CMatrix {
+        dim: 4,
+        data: rho.data.iter().map(|z| z.conj()).collect(),
+    };
+    let rho_tilde = sy_sy.matmul(&rho_conj).matmul(&sy_sy);
+    let sqrt_rho = hermitian_psd_sqrt(rho);
+    let r_herm = sqrt_rho.matmul(&rho_tilde).matmul(&sqrt_rho);
+    let eigs = r_herm.hermitian_eigenvalues();
+    if eigs.len() < 4 {
+        return 0.0;
+    }
+    let s0 = eigs[0].max(0.0).sqrt();
+    let s1 = eigs[1].max(0.0).sqrt();
+    let s2 = eigs[2].max(0.0).sqrt();
+    let s3 = eigs[3].max(0.0).sqrt();
+    (s0 - s1 - s2 - s3).max(0.0).clamp(0.0, 1.0)
+}
+
+/// Computes Wootters' Entanglement of Formation `E_f(C)` in ebits (`[0, 1]`).
+pub fn entanglement_of_formation(concurrence: f64) -> f64 {
+    let c = concurrence.clamp(0.0, 1.0);
+    let x = 0.5 * (1.0 + (1.0 - c * c).max(0.0).sqrt());
+    binary_entropy(x).clamp(0.0, 1.0)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChannelAuditRow {
+    pub channel_code: String,
+    pub channel_label: String,
+    pub two_sided: bool,
+    pub noise_param_p: f64,
+    /// Choi-Jamiołkowski entanglement fidelity `F_e = <Phi+| (I x E)(|Phi+><Phi+|) |Phi+>`.
+    pub choi_entanglement_fidelity: f64,
+    /// Horodecki average single-qubit gate fidelity `F_avg = (2 * F_e + 1) / 3`.
+    pub average_gate_fidelity: f64,
+    /// Purity `Tr(J(E)^2)` of the Choi state.
+    pub choi_purity: f64,
+    /// von Neumann entropy `S(J(E))` in bits.
+    pub choi_entropy_bits: f64,
+    /// Single-shot coherent information (quantum capacity lower bound) `max(0, S(E(I/2)) - S(J(E)))`.
+    pub coherent_info_qubits: f64,
+    /// Exact Wootters concurrence `C(rho)` of the noisy Bell pair (`(I x E)` or `(E x E)`).
+    pub wootters_concurrence: f64,
+    /// Wootters Entanglement of Formation `E_f(rho)` in ebits.
+    pub entanglement_of_formation_ebits: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChannelEsdSummary {
+    pub channel_code: String,
+    pub channel_label: String,
+    pub two_sided: bool,
+    /// Finite noise threshold `p_ESD < 1.0` where concurrence vanishes (`None` if asymptotic decay).
+    pub esd_threshold_p: Option<f64>,
+    /// Largest noise parameter `p` retaining positive single-shot coherent information `I_c > 0`.
+    pub max_positive_coherent_info_p: f64,
+    pub regime: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpenSystemChannelAudit {
+    pub schema_version: String,
+    pub two_sided_noise: bool,
+    pub summaries: Vec<ChannelEsdSummary>,
+    pub rows: Vec<ChannelAuditRow>,
+}
+
+impl OpenSystemChannelAudit {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "channel_code,channel_label,two_sided,noise_p,choi_fe,avg_gate_fid,choi_purity,choi_entropy_bits,coherent_info_q,concurrence,eof_ebits\n",
+        );
+        for r in &self.rows {
+            out.push_str(&format!(
+                "{},\"{}\",{},{:.4},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}\n",
+                r.channel_code,
+                r.channel_label,
+                r.two_sided,
+                r.noise_param_p,
+                r.choi_entanglement_fidelity,
+                r.average_gate_fidelity,
+                r.choi_purity,
+                r.choi_entropy_bits,
+                r.coherent_info_qubits,
+                r.wootters_concurrence,
+                r.entanglement_of_formation_ebits,
+            ));
+        }
+        out
+    }
+}
+
+fn bell_phi_plus() -> Statevector {
+    let mut sv = Statevector::zero_state(2);
+    let mut rng = DeterministicRng::from_seed(1);
+    sv.apply_op(&GateOp::H(0), &mut rng);
+    sv.apply_op(&GateOp::Cnot { control: 0, target: 1 }, &mut rng);
+    sv
+}
+
+fn eval_bell_concurrence(bell: &Statevector, kind: NoiseChannelKind, p: f64, two_sided: bool) -> f64 {
+    let mut dm = DensityMatrix::from_statevector(bell);
+    dm.apply_single_qubit_channel(0, kind, p);
+    if two_sided {
+        dm.apply_single_qubit_channel(1, kind, p);
+    }
+    wootters_concurrence(&dm.mat)
+}
+
+fn find_esd_threshold(bell: &Statevector, kind: NoiseChannelKind, two_sided: bool) -> Option<f64> {
+    // Scan a 40-step grid over (0, 0.98] for the first vanishing concurrence strictly before p = 1.0
+    let mut prev_p = 0.0_f64;
+    let steps = 40usize;
+    for i in 1..=steps {
+        let p = (i as f64 / steps as f64) * 0.98;
+        let c = eval_bell_concurrence(bell, kind, p, two_sided);
+        if c <= 1e-6 {
+            // Refine via 20 bisection steps over [prev_p, p]
+            let mut lo = prev_p;
+            let mut hi = p;
+            for _ in 0..20 {
+                let mid = 0.5 * (lo + hi);
+                if eval_bell_concurrence(bell, kind, mid, two_sided) <= 1e-6 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return Some(hi);
+        }
+        prev_p = p;
+    }
+    None
+}
+
+/// Evaluates Choi-Jamiołkowski process fidelity, Horodecki average gate fidelity, single-shot
+/// coherent information (`I_c = max(0, S(E(I/2)) - S(J(E)))`), exact Wootters two-qubit
+/// concurrence `C(rho)`, Entanglement of Formation `E_f`, and Entanglement Sudden Death (ESD)
+/// thresholds across single-qubit open-system Kraus channels.
+pub fn run_open_system_channel_audit(
+    channel_filter: Option<NoiseChannelKind>,
+    two_sided: bool,
+) -> OpenSystemChannelAudit {
+    let bell = bell_phi_plus();
+    let channels: Vec<NoiseChannelKind> = match channel_filter {
+        Some(c) => vec![c],
+        None => NoiseChannelKind::ALL.to_vec(),
+    };
+    let noise_grid = [0.0_f64, 0.05, 0.10, 0.20, 0.35, 0.50, 0.75, 1.0];
+
+    let mut rows = Vec::with_capacity(channels.len() * noise_grid.len());
+    let mut summaries = Vec::with_capacity(channels.len());
+
+    for kind in channels {
+        let mut max_pos_ic_p = 0.0_f64;
+        for &p in &noise_grid {
+            // 1. Choi-Jamiołkowski state J(E) = (I x E)(|Phi+><Phi+|)
+            let mut choi = DensityMatrix::from_statevector(&bell);
+            choi.apply_single_qubit_channel(0, kind, p);
+            let f_e = choi.fidelity_with_pure(&bell);
+            let f_avg = ((2.0 * f_e + 1.0) / 3.0).clamp(0.0, 1.0);
+            let choi_purity = choi.purity().clamp(0.0, 1.0);
+            let choi_s = choi.entropy_bits();
+
+            // 2. Output entropy S(E(I/2)) for Lloyd-Shor-Devetak single-shot coherent info bound
+            let mut out_1q = DensityMatrix::maximally_mixed(1);
+            out_1q.apply_single_qubit_channel(0, kind, p);
+            let coherent_info = (out_1q.entropy_bits() - choi_s).max(0.0);
+            if coherent_info > 1e-4 {
+                max_pos_ic_p = max_pos_ic_p.max(p);
+            }
+
+            // 3. Noisy Bell pair for Wootters Concurrence (1-sided or 2-sided)
+            let conc = if two_sided {
+                let mut bell_2 = choi.clone();
+                bell_2.apply_single_qubit_channel(1, kind, p);
+                wootters_concurrence(&bell_2.mat)
+            } else {
+                wootters_concurrence(&choi.mat)
+            };
+            let eof = entanglement_of_formation(conc);
+
+            rows.push(ChannelAuditRow {
+                channel_code: kind.code().to_string(),
+                channel_label: kind.label().to_string(),
+                two_sided,
+                noise_param_p: p,
+                choi_entanglement_fidelity: f_e,
+                average_gate_fidelity: f_avg,
+                choi_purity,
+                choi_entropy_bits: choi_s,
+                coherent_info_qubits: coherent_info,
+                wootters_concurrence: conc,
+                entanglement_of_formation_ebits: eof,
+            });
+        }
+
+        let esd_threshold_p = find_esd_threshold(&bell, kind, two_sided);
+        let regime = match esd_threshold_p {
+            Some(p_esd) => format!("Sudden Death (ESD @ p={p_esd:.3})"),
+            None => "Asymptotic Decay (No ESD)".to_string(),
+        };
+        summaries.push(ChannelEsdSummary {
+            channel_code: kind.code().to_string(),
+            channel_label: kind.label().to_string(),
+            two_sided,
+            esd_threshold_p,
+            max_positive_coherent_info_p: max_pos_ic_p,
+            regime,
+        });
+    }
+
+    OpenSystemChannelAudit {
+        schema_version: "1.0".to_string(),
+        two_sided_noise: two_sided,
+        summaries,
+        rows,
     }
 }
