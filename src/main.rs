@@ -30,8 +30,8 @@ use quantacrypt_studio::pqc_lattice::{
     run_ml_kem_profile_sweep_row, MlDsaProfile, MlKemParameterScorecard, MlKemProfile,
 };
 use quantacrypt_studio::qkd::{
-    run_depolarizing_threshold_scorecard, run_finite_key_qkd_audit, simulate_b92, simulate_bb84,
-    simulate_e91,
+    run_depolarizing_threshold_scorecard, run_finite_key_qkd_audit, run_quantum_repeater_audit,
+    simulate_b92, simulate_bb84, simulate_e91,
 };
 use quantacrypt_studio::qudit::{run_qudit_lab, QuditPreset};
 use quantacrypt_studio::statevector::{QuantumCircuit, Statevector};
@@ -213,6 +213,27 @@ enum Commands {
         /// Apply symmetric two-sided noise (E x E) to both qubits of the Bell pair
         #[arg(long)]
         two_sided: bool,
+        /// Output format: table, json, or csv
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional path to write JSON or CSV output
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Run BDCZ multi-hop quantum repeater, BBPSSW purification & PLOB repeaterless bound audit
+    RepeaterAudit {
+        /// Elementary link Werner fidelity F0 (0.55 .. 0.999)
+        #[arg(long, default_value_t = 0.96)]
+        f0: f64,
+        /// Number of BBPSSW purification rounds per elementary link (0..=3)
+        #[arg(long, default_value_t = 1)]
+        purify_rounds: usize,
+        /// Quantum memory coherence time T2 in milliseconds
+        #[arg(long, default_value_t = 50.0)]
+        t2_ms: f64,
+        /// Optical fiber attenuation in dB/km (SMF-28 1550 nm = 0.20)
+        #[arg(long, default_value_t = 0.20)]
+        alpha_db_km: f64,
         /// Output format: table, json, or csv
         #[arg(long, default_value = "table")]
         format: String,
@@ -839,6 +860,77 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     fs::write(&path, &text)?;
                     println!(
                         "Wrote open-system channel audit ({format}) to {}",
+                        path.display()
+                    );
+                } else {
+                    println!("{text}");
+                }
+            }
+            Commands::RepeaterAudit {
+                f0,
+                purify_rounds,
+                t2_ms,
+                alpha_db_km,
+                format,
+                out,
+            } => {
+                let audit = run_quantum_repeater_audit(f0, purify_rounds, t2_ms, alpha_db_km);
+                let text = match format.to_ascii_lowercase().as_str() {
+                    "json" => audit.to_json_pretty()?,
+                    "csv" => audit.to_csv(),
+                    "table" => {
+                        let cross = audit
+                            .plob_crossover_km
+                            .map(|d| format!("{d:.0} km"))
+                            .unwrap_or_else(|| "None".to_string());
+                        let mut buf = format!(
+                            "=== BDCZ Multi-Hop Quantum Repeater, BBPSSW Purification & PLOB Bound Audit ===\n\
+                             F0={:.3} | BBPSSW rounds={} | T2={:.1} ms | alpha={:.2} dB/km | PLOB Crossover={}\n\
+                             {:>7} {:>4} {:>7} {:>7} {:>7} {:>7} {:>11} {:>11} {:>9} {:>5}\n",
+                            audit.elementary_fidelity_f0,
+                            audit.bbpssw_purify_rounds,
+                            audit.memory_t2_ms,
+                            audit.fiber_alpha_db_km,
+                            cross,
+                            "Dist_km",
+                            "N*",
+                            "F_link",
+                            "F_end",
+                            "QBER",
+                            "CHSH_S",
+                            "C_PLOB",
+                            "R_rep",
+                            "Gain",
+                            ">PLOB"
+                        );
+                        for r in &audit.rows {
+                            buf.push_str(&format!(
+                                "{:>7.0} {:>4} {:>7.4} {:>7.4} {:>7.4} {:>7.3} {:>11.3e} {:>11.3e} {:>9.2e} {:>5}\n",
+                                r.total_distance_km,
+                                r.optimal_segments_n,
+                                r.link_fidelity_post_purify,
+                                r.end_to_end_fidelity,
+                                r.end_to_end_qber,
+                                r.end_to_end_chsh_s,
+                                r.plob_bound_bits,
+                                r.repeater_key_rate_bits,
+                                r.gain_over_plob,
+                                if r.beats_plob_bound { "YES" } else { "no" },
+                            ));
+                        }
+                        buf
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unsupported format '{other}'; expected table, json, or csv"
+                        )
+                        .into());
+                    }
+                };
+                if let Some(path) = out {
+                    fs::write(&path, &text)?;
+                    println!(
+                        "Wrote quantum repeater & PLOB audit ({format}) to {}",
                         path.display()
                     );
                 } else {

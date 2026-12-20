@@ -34,8 +34,8 @@ use crate::pqc_lattice::{
     MlDsaParameterScorecard, MlKemParameterScorecard, MlKemProfile,
 };
 use crate::qkd::{
-    run_depolarizing_threshold_scorecard, run_finite_key_qkd_audit, DepolarizingThresholdScorecard,
-    FiniteKeyQkdAudit,
+    run_depolarizing_threshold_scorecard, run_finite_key_qkd_audit, run_quantum_repeater_audit,
+    DepolarizingThresholdScorecard, FiniteKeyQkdAudit, QuantumRepeaterAudit,
 };
 use crate::qudit::{run_qudit_lab, QuditPreset};
 use crate::statevector::{GateOp, QuantumCircuit, Statevector};
@@ -78,6 +78,9 @@ pub enum PaletteAction {
     RunChannelAudit,
     ExportChannelAuditJson,
     ExportChannelAuditCsv,
+    RunRepeaterAudit,
+    ExportRepeaterAuditJson,
+    ExportRepeaterAuditCsv,
     OpenWorksetModal,
     QuickSaveF5,
     QuickLoadF9,
@@ -241,6 +244,24 @@ pub fn build_palette_entries() -> Vec<PaletteEntry> {
         PaletteAction::ExportChannelAuditCsv,
     );
     push(
+        "QKD",
+        "Run Multi-Hop Quantum Repeater, BBPSSW Purification & PLOB Bound Audit".to_string(),
+        "Compare BDCZ nested entanglement swapping & BBPSSW purification against the PLOB direct-fiber bound (50..1000 km)".to_string(),
+        PaletteAction::RunRepeaterAudit,
+    );
+    push(
+        "Export",
+        "Export: Quantum Repeater & PLOB Bound Audit (.json)".to_string(),
+        "Write BDCZ repeater chain, BBPSSW purification & PLOB crossover audit to JSON".to_string(),
+        PaletteAction::ExportRepeaterAuditJson,
+    );
+    push(
+        "Export",
+        "Export: Quantum Repeater & PLOB Bound Audit (.csv)".to_string(),
+        "Write BDCZ repeater chain, BBPSSW purification & PLOB crossover audit to CSV".to_string(),
+        PaletteAction::ExportRepeaterAuditCsv,
+    );
+    push(
         "Export",
         "Worksets & Portable .qworkset.json Modal".to_string(),
         "Manage SQLite WAL slots and portable SHA-256 JSON worksets".to_string(),
@@ -337,6 +358,11 @@ pub struct QuantaCryptApp {
     pub show_channel_audit_modal: bool,
     pub channel_audit_two_sided: bool,
     pub last_channel_audit: Option<OpenSystemChannelAudit>,
+    pub show_repeater_audit_modal: bool,
+    pub repeater_f0: f64,
+    pub repeater_purify_rounds: usize,
+    pub repeater_t2_ms: f64,
+    pub last_repeater_audit: Option<QuantumRepeaterAudit>,
     pub slot_name_input: String,
     pub json_path_input: String,
     pub slot_list_cache: Vec<WorksetSlotSummary>,
@@ -405,6 +431,11 @@ impl QuantaCryptApp {
             show_channel_audit_modal: false,
             channel_audit_two_sided: false,
             last_channel_audit: None,
+            show_repeater_audit_modal: false,
+            repeater_f0: 0.96,
+            repeater_purify_rounds: 1,
+            repeater_t2_ms: 50.0,
+            last_repeater_audit: None,
             slot_name_input: "session_alpha".to_string(),
             json_path_input: "session_alpha.qworkset.json".to_string(),
             slot_list_cache,
@@ -498,6 +529,72 @@ impl QuantaCryptApp {
         }
         self.last_channel_audit
             .get_or_insert_with(|| run_open_system_channel_audit(None, two_sided))
+    }
+
+    pub fn ensure_repeater_audit(&mut self) -> &QuantumRepeaterAudit {
+        let f0 = self.repeater_f0;
+        let rounds = self.repeater_purify_rounds;
+        let t2 = self.repeater_t2_ms;
+        let stale = self
+            .last_repeater_audit
+            .as_ref()
+            .map(|a| {
+                (a.elementary_fidelity_f0 - f0).abs() > 1e-6
+                    || a.bbpssw_purify_rounds != rounds
+                    || (a.memory_t2_ms - t2).abs() > 1e-6
+            })
+            .unwrap_or(true);
+        if stale {
+            self.last_repeater_audit = Some(run_quantum_repeater_audit(f0, rounds, t2, 0.20));
+        }
+        self.last_repeater_audit
+            .get_or_insert_with(|| run_quantum_repeater_audit(f0, rounds, t2, 0.20))
+    }
+
+    fn export_repeater_audit_dialog(&mut self, is_csv: bool) {
+        let audit = self.ensure_repeater_audit().clone();
+        let (default_name, filter_lbl, ext, payload_res) = if is_csv {
+            (
+                "quantacrypt_repeater_plob_audit.csv",
+                "CSV Table",
+                "csv",
+                Ok(audit.to_csv()),
+            )
+        } else {
+            (
+                "quantacrypt_repeater_plob_audit.json",
+                "JSON Audit",
+                "json",
+                audit
+                    .to_json_pretty()
+                    .map_err(|e| format!("JSON serialize error: {e}")),
+            )
+        };
+        let payload = match payload_res {
+            Ok(txt) => txt,
+            Err(e) => {
+                self.status_banner = e;
+                return;
+            }
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(filter_lbl, &[ext])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            match std::fs::write(&path, payload) {
+                Ok(()) => {
+                    self.status_banner = format!(
+                        "Exported Quantum Repeater & PLOB audit ({}) to {}",
+                        ext.to_ascii_uppercase(),
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    self.status_banner = format!("Repeater audit export failed: {e}");
+                }
+            }
+        }
     }
 
     fn export_channel_audit_dialog(&mut self, is_csv: bool) {
@@ -886,6 +983,26 @@ impl QuantaCryptApp {
             }
             PaletteAction::ExportChannelAuditJson => self.export_channel_audit_dialog(false),
             PaletteAction::ExportChannelAuditCsv => self.export_channel_audit_dialog(true),
+            PaletteAction::RunRepeaterAudit => {
+                let audit = run_quantum_repeater_audit(
+                    self.repeater_f0,
+                    self.repeater_purify_rounds,
+                    self.repeater_t2_ms,
+                    0.20,
+                );
+                let cross = audit
+                    .plob_crossover_km
+                    .map(|d| format!("{d:.0} km"))
+                    .unwrap_or_else(|| "None".to_string());
+                self.status_banner = format!(
+                    "Quantum Repeater & PLOB Bound Audit computed ({} distances, PLOB crossover={cross}).",
+                    audit.rows.len()
+                );
+                self.last_repeater_audit = Some(audit);
+                self.show_repeater_audit_modal = true;
+            }
+            PaletteAction::ExportRepeaterAuditJson => self.export_repeater_audit_dialog(false),
+            PaletteAction::ExportRepeaterAuditCsv => self.export_repeater_audit_dialog(true),
             PaletteAction::OpenWorksetModal => {
                 self.refresh_slot_list();
                 self.show_workset_modal = true;
@@ -2978,6 +3095,112 @@ impl QuantaCryptApp {
                 self.export_channel_audit_dialog(is_csv);
             }
         }
+
+        if self.show_repeater_audit_modal {
+            let mut open = self.show_repeater_audit_modal;
+            let mut rerun_req = false;
+            let mut export_req: Option<bool> = None;
+            let mut f0_local = self.repeater_f0;
+            let mut rounds_local = self.repeater_purify_rounds;
+            let mut t2_local = self.repeater_t2_ms;
+            let audit_opt = self.last_repeater_audit.clone();
+            egui::Window::new("Multi-Hop Quantum Repeater, BBPSSW Purification & PLOB Bound Audit")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(820.0)
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("F0:");
+                        if ui
+                            .add(egui::Slider::new(&mut f0_local, 0.75..=0.995).fixed_decimals(3))
+                            .changed()
+                        {
+                            rerun_req = true;
+                        }
+                        ui.label("BBPSSW rounds:");
+                        if ui
+                            .add(egui::Slider::new(&mut rounds_local, 0..=3))
+                            .changed()
+                        {
+                            rerun_req = true;
+                        }
+                        ui.label("T2 (ms):");
+                        if ui
+                            .add(egui::Slider::new(&mut t2_local, 5.0..=500.0).fixed_decimals(1))
+                            .changed()
+                        {
+                            rerun_req = true;
+                        }
+                    });
+                    if let Some(audit) = &audit_opt {
+                        let cross = audit
+                            .plob_crossover_km
+                            .map(|d| format!("{d:.0} km"))
+                            .unwrap_or_else(|| "None".to_string());
+                        ui.label(format!(
+                            "SMF-28 alpha={:.2} dB/km | PLOB Crossover: {} | Max Secure Distance: {:.0} km",
+                            audit.fiber_alpha_db_km, cross, audit.max_secure_distance_km
+                        ));
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            egui::Grid::new("repeater_audit_rows_grid")
+                                .striped(true)
+                                .min_col_width(60.0)
+                                .show(ui, |ui| {
+                                    ui.strong("Dist (km)");
+                                    ui.strong("N*");
+                                    ui.strong("F_link");
+                                    ui.strong("F_end");
+                                    ui.strong("QBER");
+                                    ui.strong("CHSH S");
+                                    ui.strong("C_PLOB");
+                                    ui.strong("R_rep");
+                                    ui.strong(">PLOB");
+                                    ui.end_row();
+                                    for r in &audit.rows {
+                                        ui.monospace(format!("{:.0}", r.total_distance_km));
+                                        ui.monospace(format!("{}", r.optimal_segments_n));
+                                        ui.monospace(format!("{:.4}", r.link_fidelity_post_purify));
+                                        ui.monospace(format!("{:.4}", r.end_to_end_fidelity));
+                                        ui.monospace(format!("{:.4}", r.end_to_end_qber));
+                                        ui.monospace(format!("{:.3}", r.end_to_end_chsh_s));
+                                        ui.monospace(format!("{:.2e}", r.plob_bound_bits));
+                                        ui.monospace(format!("{:.2e}", r.repeater_key_rate_bits));
+                                        ui.monospace(if r.beats_plob_bound { "YES" } else { "no" });
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Recompute").clicked() {
+                            rerun_req = true;
+                        }
+                        if ui.button("Export JSON").clicked() {
+                            export_req = Some(false);
+                        }
+                        if ui.button("Export CSV").clicked() {
+                            export_req = Some(true);
+                        }
+                        if ui.button("Close (Esc)").clicked() {
+                            self.show_repeater_audit_modal = false;
+                        }
+                    });
+                });
+            self.repeater_f0 = f0_local;
+            self.repeater_purify_rounds = rounds_local;
+            self.repeater_t2_ms = t2_local;
+            if !open {
+                self.show_repeater_audit_modal = false;
+            }
+            if rerun_req {
+                self.execute_palette_action(PaletteAction::RunRepeaterAudit);
+            }
+            if let Some(is_csv) = export_req {
+                self.export_repeater_audit_dialog(is_csv);
+            }
+        }
     }
 
     pub fn ui_step(&mut self, ctx: &egui::Context) {
@@ -3009,6 +3232,8 @@ impl QuantaCryptApp {
         if esc_pressed {
             if self.cmd_palette_open {
                 self.cmd_palette_open = false;
+            } else if self.show_repeater_audit_modal {
+                self.show_repeater_audit_modal = false;
             } else if self.show_channel_audit_modal {
                 self.show_channel_audit_modal = false;
             } else if self.show_ft_resource_modal {

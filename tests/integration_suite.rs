@@ -927,3 +927,66 @@ fn open_system_channel_audit_verifies_choi_fidelity_concurrence_and_esd_threshol
         .iter()
         .any(|e| matches!(e.action, PaletteAction::RunChannelAudit)));
 }
+
+#[test]
+fn quantum_repeater_audit_verifies_bbpssw_fixed_point_plob_bound_and_crossover() {
+    use quantacrypt_studio::qkd::{
+        bbpssw_purify_step, plob_repeaterless_bound_bits, run_quantum_repeater_audit,
+        QuantumRepeaterAudit,
+    };
+
+    // Exact BBPSSW fixed point at F = 0.5 (p_succ = 5/9, F_out = 0.5)
+    let (f_half, p_half) = bbpssw_purify_step(0.5);
+    assert!((f_half - 0.5).abs() < 1e-12);
+    assert!((p_half - (5.0 / 9.0)).abs() < 1e-12);
+
+    // Strictly improves fidelity when 0.5 < F < 1.0 (e.g., F = 0.80 -> F' > 0.80)
+    let (f_imp, p_imp) = bbpssw_purify_step(0.80);
+    assert!(f_imp > 0.80 && f_imp < 1.0);
+    assert!(p_imp > 0.5 && p_imp < 1.0);
+
+    // Exact PLOB repeaterless bound at 50 km (eta = 0.1) and 500 km (eta = 1e-10, via ln_1p)
+    let plob_50 = plob_repeaterless_bound_bits(50.0, 0.20);
+    let expected_50 = -(0.9_f64.log2());
+    assert!((plob_50 - expected_50).abs() < 1e-12);
+    let plob_500 = plob_repeaterless_bound_bits(500.0, 0.20);
+    let expected_500 = 1e-10 / std::f64::consts::LN_2;
+    assert!(
+        ((plob_500 - expected_500) / expected_500).abs() < 1e-8,
+        "PLOB ln_1p precision check failed at 500 km: got {plob_500:e}, expected {expected_500:e}"
+    );
+
+    // Full multi-hop audit: short link below PLOB, long link beats PLOB by orders of magnitude
+    let audit = run_quantum_repeater_audit(0.96, 1, 50.0, 0.20);
+    assert_eq!(audit.rows.len(), 10);
+    assert!(
+        audit.plob_crossover_km.is_some_and(|d| (100.0..=400.0).contains(&d)),
+        "Expected PLOB crossover in 100..400 km, got {:?}",
+        audit.plob_crossover_km
+    );
+    let r50 = &audit.rows[0];
+    let r600 = audit
+        .rows
+        .iter()
+        .find(|r| (r.total_distance_km - 600.0).abs() < 1e-6)
+        .expect("600 km row");
+    assert!(!r50.beats_plob_bound);
+    assert!(r600.beats_plob_bound);
+    assert!(r600.optimal_segments_n >= 4);
+    assert!(r600.gain_over_plob > 1e4);
+
+    // JSON & CSV roundtrips
+    let json = audit.to_json_pretty().expect("serialize repeater json");
+    let parsed: QuantumRepeaterAudit =
+        serde_json::from_str(&json).expect("roundtrip repeater json");
+    assert_eq!(parsed.rows.len(), 10);
+    let csv = audit.to_csv();
+    assert_eq!(csv.lines().count(), 11);
+    assert!(csv.contains("plob_bound_bits,repeater_key_rate_bits,gain_over_plob"));
+
+    // Palette integration check
+    let entries = build_palette_entries();
+    assert!(search_palette_entries(&entries, "repeater plob", 5)
+        .iter()
+        .any(|e| matches!(e.action, PaletteAction::RunRepeaterAudit)));
+}

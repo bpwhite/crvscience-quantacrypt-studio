@@ -758,3 +758,210 @@ pub fn run_finite_key_qkd_audit(qber: f64, eps_sec: f64) -> FiniteKeyQkdAudit {
         rows,
     }
 }
+
+/// Exact Pirandola-Laurenza-Ottaviani-Banchi (PLOB 2017) repeaterless secret-key capacity bound
+/// `C_PLOB(L) = -log2(1 - eta(L))` in bits per channel use, evaluated via `ln_1p` for full precision
+/// even at ultra-low transmissivity (`L >= 500 km`).
+pub fn plob_repeaterless_bound_bits(distance_km: f64, alpha_db_km: f64) -> f64 {
+    let dist = distance_km.max(0.0);
+    let alpha = alpha_db_km.max(0.0);
+    let eta = 10.0_f64.powf(-alpha * dist / 10.0).clamp(0.0, 1.0 - 1e-15);
+    -((-eta).ln_1p()) / std::f64::consts::LN_2
+}
+
+/// Exact single round of Bennett-Brassard-Popescu-Schumacher-Smolin-Wootters (BBPSSW 1996)
+/// Werner-state entanglement purification. Returns `(fidelity_out, success_probability)`.
+/// Fixed point at `F = 0.5`; strictly improves fidelity whenever `0.5 < F < 1.0`.
+pub fn bbpssw_purify_step(fidelity: f64) -> (f64, f64) {
+    let f = fidelity.clamp(0.25, 1.0);
+    let one_m_f = 1.0 - f;
+    let p_succ = f * f + (2.0 / 3.0) * f * one_m_f + (5.0 / 9.0) * one_m_f * one_m_f;
+    if p_succ <= 1e-15 {
+        return (0.25, 0.0);
+    }
+    let f_out = (f * f + (one_m_f / 3.0).powi(2)) / p_succ;
+    (f_out.clamp(0.25, 1.0), p_succ.clamp(0.0, 1.0))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RepeaterDistanceRow {
+    pub total_distance_km: f64,
+    pub optimal_segments_n: usize,
+    pub nesting_levels_k: usize,
+    pub segment_length_km: f64,
+    pub link_fidelity_post_purify: f64,
+    pub end_to_end_fidelity: f64,
+    pub end_to_end_qber: f64,
+    pub end_to_end_chsh_s: f64,
+    pub plob_bound_bits: f64,
+    pub repeater_key_rate_bits: f64,
+    pub gain_over_plob: f64,
+    pub beats_plob_bound: bool,
+    pub bell_violated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QuantumRepeaterAudit {
+    pub elementary_fidelity_f0: f64,
+    pub bbpssw_purify_rounds: usize,
+    pub memory_t2_ms: f64,
+    pub fiber_alpha_db_km: f64,
+    pub detector_efficiency: f64,
+    pub bsm_efficiency: f64,
+    pub plob_crossover_km: Option<f64>,
+    pub max_secure_distance_km: f64,
+    pub rows: Vec<RepeaterDistanceRow>,
+}
+
+impl QuantumRepeaterAudit {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "total_distance_km,optimal_segments_n,nesting_levels_k,segment_length_km,link_fidelity_post_purify,end_to_end_fidelity,end_to_end_qber,end_to_end_chsh_s,plob_bound_bits,repeater_key_rate_bits,gain_over_plob,beats_plob_bound,bell_violated\n",
+        );
+        for r in &self.rows {
+            out.push_str(&format!(
+                "{:.1},{},{},{:.2},{:.6},{:.6},{:.6},{:.5},{:.6e},{:.6e},{:.4e},{},{}\n",
+                r.total_distance_km,
+                r.optimal_segments_n,
+                r.nesting_levels_k,
+                r.segment_length_km,
+                r.link_fidelity_post_purify,
+                r.end_to_end_fidelity,
+                r.end_to_end_qber,
+                r.end_to_end_chsh_s,
+                r.plob_bound_bits,
+                r.repeater_key_rate_bits,
+                r.gain_over_plob,
+                r.beats_plob_bound,
+                r.bell_violated,
+            ));
+        }
+        out
+    }
+}
+
+/// Audits a nested BDCZ multi-hop quantum repeater chain (`N = 2^k`, `k = 0..=4`) with quantum-memory
+/// `T2` dephasing and iterative BBPSSW entanglement purification against the PLOB repeaterless
+/// direct-fiber secret-key capacity bound across `50..1000 km`.
+pub fn run_quantum_repeater_audit(
+    elementary_fidelity_f0: f64,
+    bbpssw_purify_rounds: usize,
+    memory_t2_ms: f64,
+    fiber_alpha_db_km: f64,
+) -> QuantumRepeaterAudit {
+    let f0 = elementary_fidelity_f0.clamp(0.55, 0.999);
+    let rounds = bbpssw_purify_rounds.min(3);
+    let t2_ms = memory_t2_ms.clamp(0.5, 10_000.0);
+    let alpha = fiber_alpha_db_km.clamp(0.05, 1.0);
+    let p_det = 0.85_f64;
+    let p_bsm = 0.50_f64;
+    let c_fiber_km_per_ms = 200.0_f64;
+    let tsirelson = 2.0 * std::f64::consts::SQRT_2;
+
+    let distances = [
+        50.0_f64, 100.0, 150.0, 200.0, 300.0, 400.0, 500.0, 600.0, 800.0, 1000.0,
+    ];
+
+    let mut rows = Vec::with_capacity(distances.len());
+    let mut plob_crossover_km = None;
+    let mut max_secure_distance_km = 0.0_f64;
+
+    for &dist in &distances {
+        let plob = plob_repeaterless_bound_bits(dist, alpha);
+        let mut best_row: Option<RepeaterDistanceRow> = None;
+
+        for k in 0..=4usize {
+            let n_seg = 1usize << k;
+            let seg_km = dist / (n_seg as f64);
+            let eta_seg = 10.0_f64.powf(-alpha * seg_km / 10.0).clamp(0.0, 1.0);
+            let p_link = eta_seg * p_det;
+
+            // Memory exponential dephasing over elementary heralding round-trip time
+            let t_wait_ms = seg_km / c_fiber_km_per_ms;
+            let w0 = ((4.0 * f0 - 1.0) / 3.0).clamp(0.0, 1.0);
+            let w_mem = w0 * (-t_wait_ms / t2_ms).exp();
+            let mut f_link = (1.0 + 3.0 * w_mem) * 0.25;
+
+            let mut pur_rate_factor = 1.0_f64;
+            for _ in 0..rounds {
+                if f_link <= 0.5 {
+                    pur_rate_factor = 0.0;
+                    break;
+                }
+                let (f_next, p_succ) = bbpssw_purify_step(f_link);
+                f_link = f_next;
+                pur_rate_factor *= 0.5 * p_succ;
+            }
+
+            let w_pur = ((4.0 * f_link - 1.0) / 3.0).clamp(0.0, 1.0);
+            let w_end = w_pur.powi(n_seg as i32);
+            let f_end = (1.0 + 3.0 * w_end) * 0.25;
+            let qber_end = ((1.0 - w_end) * 0.5).clamp(0.0, 0.5);
+            let chsh_end = tsirelson * w_end;
+            let r_inf = (1.0 - 2.0 * binary_entropy(qber_end)).max(0.0);
+
+            // Memory-assisted parallel heralding rate per channel use (BDCZ 3/2 wait factor per nesting level)
+            let swap_factor = (p_bsm / 1.5).powi(k as i32);
+            let key_rate = p_link * pur_rate_factor * swap_factor * r_inf;
+            let gain = if plob > 1e-300 {
+                key_rate / plob
+            } else {
+                0.0
+            };
+
+            let candidate = RepeaterDistanceRow {
+                total_distance_km: dist,
+                optimal_segments_n: n_seg,
+                nesting_levels_k: k,
+                segment_length_km: seg_km,
+                link_fidelity_post_purify: f_link,
+                end_to_end_fidelity: f_end,
+                end_to_end_qber: qber_end,
+                end_to_end_chsh_s: chsh_end,
+                plob_bound_bits: plob,
+                repeater_key_rate_bits: key_rate,
+                gain_over_plob: gain,
+                beats_plob_bound: key_rate > plob,
+                bell_violated: chsh_end > 2.0,
+            };
+
+            let take = match &best_row {
+                None => true,
+                Some(prev) => {
+                    candidate.repeater_key_rate_bits > prev.repeater_key_rate_bits
+                        || (candidate.repeater_key_rate_bits == prev.repeater_key_rate_bits
+                            && candidate.end_to_end_fidelity > prev.end_to_end_fidelity)
+                }
+            };
+            if take {
+                best_row = Some(candidate);
+            }
+        }
+
+        if let Some(row) = best_row {
+            if row.beats_plob_bound && plob_crossover_km.is_none() {
+                plob_crossover_km = Some(row.total_distance_km);
+            }
+            if row.repeater_key_rate_bits > 0.0 {
+                max_secure_distance_km = max_secure_distance_km.max(row.total_distance_km);
+            }
+            rows.push(row);
+        }
+    }
+
+    QuantumRepeaterAudit {
+        elementary_fidelity_f0: f0,
+        bbpssw_purify_rounds: rounds,
+        memory_t2_ms: t2_ms,
+        fiber_alpha_db_km: alpha,
+        detector_efficiency: p_det,
+        bsm_efficiency: p_bsm,
+        plob_crossover_km,
+        max_secure_distance_km,
+        rows,
+    }
+}
